@@ -884,7 +884,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn shutdown_rejects_new_streams_while_existing_streams_drain_to_deadline() {
         let (tls_acceptor, client_config) = tls_configs();
         let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
@@ -913,12 +913,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<()>();
         let serving = tokio::spawn(async move {
             server
                 .serve_until(
                     listener,
                     async move {
                         let _ = shutdown_rx.await;
+                        let _ = shutdown_seen_tx.send(());
                     },
                     Duration::from_millis(350),
                 )
@@ -968,13 +970,11 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         shutdown_tx.send(()).unwrap();
-        timeout(TEST_DEADLINE, async {
-            while let Ok(mut probe) = TcpStream::connect(address).await {
-                let _ = timeout(Duration::from_millis(100), probe.read(&mut [0])).await;
-            }
-        })
-        .await
-        .unwrap();
+        timeout(TEST_DEADLINE, shutdown_seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let listener_probe = tokio::spawn(async move { TcpStream::connect(address).await });
 
         send_frame(&mut client, Frame::control(Command::Syn, 2)).await;
         send_frame(&mut client, Frame::data(2, Bytes::from_static(b"rejected"))).await;
@@ -1017,11 +1017,21 @@ mod tests {
                 Ok(0) => true,
                 Err(error) => matches!(
                     error.kind(),
-                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
                 ),
                 Ok(_) => false,
             },
             "hard drain cutoff should terminate the remaining TLS connection"
+        );
+        assert!(
+            timeout(Duration::from_secs(10), listener_probe)
+                .await
+                .expect("listener-close probe timed out")
+                .expect("listener-close probe task panicked")
+                .is_err(),
+            "listener should reject a connection after shutdown"
         );
     }
 
