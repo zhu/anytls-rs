@@ -49,6 +49,7 @@ async fn proxy(stream: Arc<Stream>, version_two: bool) -> Result<()> {
         } else {
             None
         };
+        stream.set_target_delivery_input().await;
         let sockets = UdpSockets::default();
 
         tokio::select! {
@@ -315,6 +316,7 @@ async fn stream_to_udp(
                 io::Error::new(io::ErrorKind::WriteZero, "Incomplete UDP datagram send").into(),
             );
         }
+        stream.acknowledge_all_input_delivery();
         stats.packets_out.fetch_add(1, Ordering::Relaxed);
         stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
     }

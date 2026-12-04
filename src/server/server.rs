@@ -3,6 +3,7 @@
 use crate::padding::PaddingFactory;
 use crate::server::handler::{StreamHandler, TcpProxyHandler};
 use crate::session::Session;
+use crate::session::flow_control::InboundByteBudget;
 use crate::util::{
     AnyTlsError, Result, StringMap, authenticate_client, configure_tcp_stream, hash_password,
 };
@@ -17,6 +18,7 @@ use tracing::{Instrument, field, info_span};
 
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub use crate::session::flow_control::{DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_SESSION};
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -31,6 +33,9 @@ struct ConnectionContext {
     server_settings: Option<StringMap>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
+    max_streams_per_session: usize,
+    total_streams: Arc<Semaphore>,
+    inbound_bytes: Arc<InboundByteBudget>,
 }
 
 /// Server manages AnyTLS server connections
@@ -42,6 +47,9 @@ pub struct Server {
     server_settings: Option<StringMap>,
     connection_limit: Arc<Semaphore>,
     handshake_timeout: Duration,
+    max_streams_per_session: usize,
+    stream_limit: Arc<Semaphore>,
+    inbound_bytes: Arc<InboundByteBudget>,
 }
 
 impl Server {
@@ -62,6 +70,9 @@ impl Server {
             server_settings,
             connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
+            stream_limit: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
+            inbound_bytes: Arc::new(InboundByteBudget::default()),
         }
     }
 
@@ -82,6 +93,9 @@ impl Server {
             server_settings,
             connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
+            stream_limit: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
+            inbound_bytes: Arc::new(InboundByteBudget::default()),
         }
     }
 
@@ -112,6 +126,24 @@ impl Server {
         }
         self.connection_limit = Arc::new(Semaphore::new(max_connections));
         self.handshake_timeout = handshake_timeout;
+        Ok(self)
+    }
+
+    /// Configure the maximum live proxy streams per TLS session and per server.
+    pub fn with_stream_limits(
+        mut self,
+        max_streams_per_session: usize,
+        max_streams: usize,
+    ) -> Result<Self> {
+        if max_streams_per_session == 0
+            || max_streams_per_session > Semaphore::MAX_PERMITS
+            || max_streams == 0
+            || max_streams > Semaphore::MAX_PERMITS
+        {
+            return Err(AnyTlsError::Config("stream limits are out of range".into()));
+        }
+        self.max_streams_per_session = max_streams_per_session;
+        self.stream_limit = Arc::new(Semaphore::new(max_streams));
         Ok(self)
     }
 
@@ -184,6 +216,9 @@ impl Server {
                         server_settings: self.server_settings.clone(),
                         handshake_timeout: self.handshake_timeout,
                         shutdown: shutdown_rx.clone(),
+                        max_streams_per_session: self.max_streams_per_session,
+                        total_streams: self.stream_limit.clone(),
+                        inbound_bytes: self.inbound_bytes.clone(),
                     };
                     let span = info_span!(
                         "anytls.connection",
@@ -253,6 +288,9 @@ async fn handle_connection(
         server_settings,
         handshake_timeout,
         mut shutdown,
+        max_streams_per_session,
+        total_streams,
+        inbound_bytes,
     } = context;
     let peer_addr = tcp_stream
         .peer_addr()
@@ -305,7 +343,14 @@ async fn handle_connection(
         tokio::sync::mpsc::unbounded_channel::<Arc<crate::session::Stream>>();
 
     // Create server session
-    let mut session = Session::new_server(reader, writer, padding);
+    let mut session = Session::new_server_with_limits(
+        reader,
+        writer,
+        padding,
+        max_streams_per_session,
+        total_streams,
+        inbound_bytes,
+    );
     session.set_shutdown_receiver(shutdown);
     session.set_server_settings(server_settings.clone());
 
@@ -392,14 +437,41 @@ async fn run_stream_handlers(
             }
             stream = streams.recv() => {
                 let Some(stream) = stream else { return Ok(()); };
+                if stream.is_overloaded() || stream.peer_fin_drain_expired() {
+                    continue;
+                }
                 let session = session.clone();
                 let callback = callback.clone();
                 let span = info_span!("anytls.stream.proxy", session_id = session.id(), stream_id = stream.id());
+                handlers.spawn({
+                    let stream = stream.clone();
+                    async move {
+                        if stream.wait_until_slow().await {
+                            tracing::debug!(stream_id = stream.id(), "Closing stalled inbound stream");
+                            stream.terminate_overload();
+                        }
+                    }
+                });
                 handlers.spawn(async move {
+                    let admission_lease = stream.admission_lease();
+                    if stream.is_overloaded() || stream.peer_fin_drain_expired() {
+                        return;
+                    }
                     if let Some(callback) = callback {
-                        callback(stream);
-                    } else if let Err(error) = TcpProxyHandler::new().handle_stream(stream, session).await {
-                        tracing::debug!("[Proxy] Handler ended: {}", error);
+                        callback(stream.clone());
+                        if admission_lease.is_some() {
+                            stream.closed().await;
+                            stream.wait_for_admission_release().await;
+                        }
+                    } else {
+                        let _admission_lease = admission_lease;
+                        let handler_stream = stream.clone();
+                        if let Err(error) = TcpProxyHandler::new().handle_stream(stream, session).await {
+                            tracing::debug!("[Proxy] Handler ended: {}", error);
+                        }
+                        if handler_stream.has_peer_fin() {
+                            handler_stream.release_admission();
+                        }
                     }
                 }.instrument(span));
             }
@@ -410,7 +482,7 @@ async fn run_stream_handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Command, Frame, FrameCodec};
+    use crate::protocol::{Command, Frame, FrameCodec, MAX_FRAME_PAYLOAD_SIZE};
     use crate::util::{create_server_config, generate_key_pair};
     use bytes::{Bytes, BytesMut};
     use rustls::pki_types::ServerName;
@@ -450,6 +522,9 @@ mod tests {
                 server_settings: None,
                 handshake_timeout,
                 shutdown,
+                max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
+                total_streams: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
+                inbound_bytes: Arc::new(InboundByteBudget::default()),
             },
             shutdown_tx,
         )
@@ -489,6 +564,153 @@ mod tests {
             }
             assert_ne!(stream.read_buf(bytes).await.unwrap(), 0);
         }
+    }
+
+    struct RunningServer {
+        address: std::net::SocketAddr,
+        client_config: Arc<rustls::ClientConfig>,
+        shutdown: Option<oneshot::Sender<()>>,
+        serving: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl RunningServer {
+        async fn start(server: Server, client_config: Arc<rustls::ClientConfig>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let serving = tokio::spawn(async move {
+                server
+                    .serve_until(
+                        listener,
+                        async move {
+                            let _ = shutdown_rx.await;
+                        },
+                        Duration::from_secs(1),
+                    )
+                    .await
+            });
+            Self {
+                address,
+                client_config,
+                shutdown: Some(shutdown_tx),
+                serving,
+            }
+        }
+
+        async fn connect(&self) -> TestClient {
+            TestClient::connect(self.address, self.client_config.clone()).await
+        }
+
+        async fn stop(self) {
+            let _ = self.shutdown.unwrap().send(());
+            timeout(TEST_DEADLINE, self.serving)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    async fn start_server_until(
+        server: Arc<Server>,
+        drain_timeout: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let serving = tokio::spawn(async move {
+            server
+                .serve_until(
+                    listener,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    drain_timeout,
+                )
+                .await
+        });
+        (address, shutdown_tx, serving)
+    }
+
+    struct TestClient {
+        stream: tokio_rustls::client::TlsStream<TcpStream>,
+        buffered: BytesMut,
+    }
+
+    impl TestClient {
+        async fn connect(
+            address: std::net::SocketAddr,
+            client_config: Arc<rustls::ClientConfig>,
+        ) -> Self {
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let connector = TlsConnector::from(client_config);
+            let mut stream = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            stream
+                .write_all(&hash_password("test-password"))
+                .await
+                .unwrap();
+            stream.write_all(&0u16.to_be_bytes()).await.unwrap();
+            Self {
+                stream,
+                buffered: BytesMut::new(),
+            }
+        }
+
+        async fn settings(&mut self) {
+            send_frame(
+                &mut self.stream,
+                Frame::with_data(Command::Settings, 0, Bytes::from_static(b"v=2")),
+            )
+            .await;
+        }
+
+        async fn send(&mut self, frame: Frame) {
+            send_frame(&mut self.stream, frame).await;
+        }
+
+        async fn flush(&mut self) {
+            self.stream.flush().await.unwrap();
+        }
+
+        async fn next_frame(&mut self) -> Frame {
+            timeout(
+                TEST_DEADLINE,
+                read_frame(&mut self.stream, &mut self.buffered),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn frame_for(&mut self, command: Command, stream_id: u32) -> Frame {
+            loop {
+                let frame = self.next_frame().await;
+                if frame.cmd == command && frame.stream_id == stream_id {
+                    return frame;
+                }
+            }
+        }
+
+        async fn rejected_syn(&mut self, stream_id: u32) {
+            let frame = self.frame_for(Command::SynAck, stream_id).await;
+            assert!(!frame.data.is_empty());
+        }
+    }
+
+    async fn expect_accepted(receiver: &mut mpsc::UnboundedReceiver<u32>, stream_id: u32) {
+        assert_eq!(
+            timeout(TEST_DEADLINE, receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            stream_id
+        );
     }
 
     #[test]
@@ -599,6 +821,16 @@ mod tests {
     async fn wait_for_permits(server: &Server, count: usize) {
         timeout(TEST_DEADLINE, async {
             while server.connection_limit.available_permits() != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_for_stream_permits(server: &Server, count: usize) {
+        timeout(TEST_DEADLINE, async {
+            while server.stream_limit.available_permits() != count {
                 tokio::task::yield_now().await;
             }
         })
@@ -836,5 +1068,300 @@ mod tests {
             ),
             "the stalled handshake must be terminated"
         );
+    }
+
+    #[tokio::test]
+    async fn active_stream_limit_rejects_the_seventeenth_syn() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+        });
+        let running = RunningServer::start(server, client_config).await;
+        let mut client = running.connect().await;
+        client.settings().await;
+
+        for stream_id in 1..=16 {
+            client.send(Frame::control(Command::Syn, stream_id)).await;
+            expect_accepted(&mut accepted_rx, stream_id).await;
+        }
+
+        client.send(Frame::control(Command::Syn, 17)).await;
+        let outcome = timeout(TEST_DEADLINE, async {
+            loop {
+                tokio::select! {
+                    Some(stream_id) = accepted_rx.recv() => {
+                        if stream_id == 17 {
+                            break "accepted";
+                        }
+                    }
+                    frame = client.next_frame() => {
+                        if frame.cmd == Command::SynAck && frame.stream_id == 17 {
+                            break "rejected";
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        drop(client);
+        running.stop().await;
+
+        assert_eq!(
+            outcome.unwrap(),
+            "rejected",
+            "the seventeenth active SYN should be rejected without creating a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_does_not_block_a_healthy_stream() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+            if stream.id() == 2 {
+                tokio::spawn(async move {
+                    let mut payload = [0; 4];
+                    let read = {
+                        let mut reader = stream.reader().lock().await;
+                        reader.read_exact(&mut payload).await
+                    };
+                    if read.is_ok() {
+                        let _ = stream.send_data(Bytes::copy_from_slice(&payload)).await;
+                    }
+                    stream.close();
+                });
+            }
+        });
+        let running = RunningServer::start(server, client_config).await;
+        let mut client = running.connect().await;
+        client.settings().await;
+        for stream_id in [1, 2] {
+            client.send(Frame::control(Command::Syn, stream_id)).await;
+            expect_accepted(&mut accepted_rx, stream_id).await;
+        }
+
+        let large_frame = Bytes::from(vec![0x41; MAX_FRAME_PAYLOAD_SIZE]);
+        let sent = timeout(TEST_DEADLINE, async {
+            // Sixteen maximum-sized frames are just under the 1 MiB per-stream
+            // cap; the seventeenth must overload only stream 1. Do not send a
+            // much larger burst after that decision, since it only measures
+            // TLS throughput instead of stream isolation.
+            for _ in 0..17 {
+                client.send(Frame::data(1, large_frame.clone())).await;
+            }
+            client
+                .send(Frame::data(2, Bytes::from_static(b"live")))
+                .await;
+            client.flush().await;
+        })
+        .await;
+
+        let response = timeout(TEST_DEADLINE, async {
+            loop {
+                let frame = client.next_frame().await;
+                if frame.cmd == Command::Push && frame.stream_id == 2 {
+                    break frame.data;
+                }
+            }
+        })
+        .await;
+
+        drop(client);
+        running.stop().await;
+
+        sent.expect("slow-stream burst should not block the client writer");
+        assert_eq!(
+            response.expect("healthy stream should continue while another stream is stalled"),
+            Bytes::from_static(b"live")
+        );
+    }
+
+    #[tokio::test]
+    async fn overloaded_stream_releases_admission_without_waiting_for_reader_lock() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_limits(1, 1)
+        .unwrap()
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+            tokio::spawn(async move {
+                let _reader = stream.reader().lock().await;
+                stream.closed().await;
+            });
+        });
+        let running = RunningServer::start(server, client_config).await;
+        let mut client = running.connect().await;
+        client.settings().await;
+        client.send(Frame::control(Command::Syn, 1)).await;
+        expect_accepted(&mut accepted_rx, 1).await;
+
+        let large_frame = Bytes::from(vec![0x52; MAX_FRAME_PAYLOAD_SIZE]);
+        for _ in 0..17 {
+            client.send(Frame::data(1, large_frame.clone())).await;
+        }
+        client.frame_for(Command::Fin, 1).await;
+
+        client.send(Frame::control(Command::Syn, 2)).await;
+        expect_accepted(&mut accepted_rx, 2).await;
+
+        client.send(Frame::control(Command::Fin, 2)).await;
+        drop(client);
+        running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_and_server_stream_limits_release_after_peer_fin_drain() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_limits(1, 1)
+        .unwrap()
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+            tokio::spawn(async move {
+                let _reader = stream.reader().lock().await;
+                stream.closed().await;
+            });
+        });
+        let running = RunningServer::start(server, client_config).await;
+        let mut first = running.connect().await;
+        first.settings().await;
+        first.send(Frame::control(Command::Syn, 1)).await;
+        expect_accepted(&mut accepted_rx, 1).await;
+        first.send(Frame::control(Command::Syn, 2)).await;
+        first.rejected_syn(2).await;
+
+        let mut second = running.connect().await;
+        second.settings().await;
+        second.send(Frame::control(Command::Syn, 1)).await;
+        second.rejected_syn(1).await;
+
+        first.send(Frame::control(Command::Fin, 1)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        first.send(Frame::control(Command::Syn, 3)).await;
+        expect_accepted(&mut accepted_rx, 3).await;
+        second.send(Frame::control(Command::Syn, 2)).await;
+        second.rejected_syn(2).await;
+
+        first.send(Frame::control(Command::Fin, 3)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        second.send(Frame::control(Command::Syn, 3)).await;
+        expect_accepted(&mut accepted_rx, 3).await;
+
+        second.send(Frame::control(Command::Fin, 3)).await;
+        drop(first);
+        drop(second);
+        running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn hard_connection_cancellation_releases_retained_reader_resources_on_server_reuse() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Arc::new(
+            Server::new(
+                "test-password",
+                tls_acceptor,
+                PaddingFactory::default(),
+                None,
+            )
+            .with_stream_limits(1, 1)
+            .unwrap()
+            .with_stream_handler(move |stream| {
+                accepted_tx.send(stream).unwrap();
+            }),
+        );
+
+        let (address, stop, serving) =
+            start_server_until(server.clone(), Duration::from_millis(40)).await;
+        let mut first = TestClient::connect(address, client_config.clone()).await;
+        first.settings().await;
+        first.send(Frame::control(Command::Syn, 1)).await;
+        let retained_stream = timeout(TEST_DEADLINE, accepted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let retained_reader = retained_stream.reader().clone();
+        drop(retained_stream);
+        first
+            .send(Frame::data(1, Bytes::from_static(b"unread")))
+            .await;
+        timeout(TEST_DEADLINE, async {
+            while server.inbound_bytes.used() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        stop.send(()).unwrap();
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        wait_for_stream_permits(&server, 1).await;
+        assert_eq!(server.inbound_bytes.used(), 0);
+        let mut buffer = [0; 16];
+        assert_eq!(
+            timeout(TEST_DEADLINE, async {
+                retained_reader.lock().await.read(&mut buffer).await
+            })
+            .await
+            .unwrap()
+            .unwrap(),
+            0,
+            "session cancellation should wake a retained reader after the Stream handle is dropped"
+        );
+
+        // Reuse the same Server, global semaphore, and byte budget while the
+        // first Arc<Stream> remains alive in this test.
+        let (address, stop, serving) =
+            start_server_until(server.clone(), Duration::from_millis(40)).await;
+        let mut second = TestClient::connect(address, client_config).await;
+        second.settings().await;
+        second.send(Frame::control(Command::Syn, 1)).await;
+        let next_stream = timeout(TEST_DEADLINE, accepted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_stream.id(), 1);
+
+        stop.send(()).unwrap();
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        wait_for_stream_permits(&server, 1).await;
+        assert_eq!(server.inbound_bytes.used(), 0);
+        drop(first);
+        drop(second);
     }
 }

@@ -2,6 +2,9 @@
 
 use crate::padding::PaddingFactory;
 use crate::protocol::{Command, Frame, FrameCodec, MAX_FRAME_PAYLOAD_SIZE};
+use crate::session::flow_control::{
+    EnqueueResult, InboundByteBudget, InboundFlow, ServerFlowRegistry, StreamAdmission,
+};
 use crate::session::{STREAM_CHANNEL_CAPACITY, Stream};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
@@ -9,7 +12,7 @@ use md5;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
 use tracing::{field, info_span};
 
@@ -36,6 +39,19 @@ struct HeartbeatState {
 type StreamDataReceiver = mpsc::Receiver<(u32, Bytes)>;
 const CONTROL_FRAME_QUEUE_CAPACITY: usize = 32;
 
+#[derive(Clone)]
+enum StreamReceiver {
+    Channel(mpsc::Sender<Bytes>),
+    Flow(Arc<InboundFlow>),
+}
+
+struct ServerStreamLimits {
+    per_session: Arc<Semaphore>,
+    total: Arc<Semaphore>,
+    inbound_bytes: Arc<InboundByteBudget>,
+    flows: Arc<ServerFlowRegistry>,
+}
+
 pub struct Session {
     id: u64,
     // Connection reader and writer (split TLS stream)
@@ -53,14 +69,19 @@ pub struct Session {
     control_frame_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Frame>>>>,
 
     // Channel for sending data to streams (stream_id -> sender)
-    stream_receive_tx: Arc<RwLock<HashMap<u32, mpsc::Sender<Bytes>>>>,
+    stream_receive_tx: Arc<RwLock<HashMap<u32, StreamReceiver>>>,
 
     // Session state
     is_closed: Arc<std::sync::atomic::AtomicBool>,
     received_settings: std::sync::atomic::AtomicBool,
     settings_lock: tokio::sync::Mutex<()>,
     last_peer_stream_id: std::sync::atomic::AtomicU32,
+    last_rejected_stream_id: std::sync::atomic::AtomicU32,
     shutdown: watch::Receiver<bool>,
+
+    // Server-side admission and queued-payload budgets. Clients keep their
+    // existing bounded channel behavior.
+    server_stream_limits: Option<ServerStreamLimits>,
 
     // Padding factory (wrapped in Arc for potential updates)
     padding: Arc<RwLock<Arc<PaddingFactory>>>,
@@ -91,6 +112,14 @@ pub struct Session {
     heartbeat: Option<Arc<HeartbeatState>>,
     close_notify: watch::Sender<bool>,
     close_complete: tokio::sync::Mutex<bool>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(limits) = &self.server_stream_limits {
+            limits.flows.cancel_all();
+        }
+    }
 }
 
 /// A cancelled shared-transport write may have emitted a partial frame. Never
@@ -168,7 +197,9 @@ impl Session {
             received_settings: std::sync::atomic::AtomicBool::new(false),
             settings_lock: tokio::sync::Mutex::new(()),
             last_peer_stream_id: std::sync::atomic::AtomicU32::new(0),
+            last_rejected_stream_id: std::sync::atomic::AtomicU32::new(0),
             shutdown: watch::channel(false).1,
+            server_stream_limits: None,
             padding: Arc::new(RwLock::new(padding)),
             is_client: true,
             send_padding: true,
@@ -187,6 +218,44 @@ impl Session {
 
     /// Create a new server session
     pub fn new_server<R, W>(reader: R, writer: W, padding: Arc<PaddingFactory>) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::new_server_with_policy(reader, writer, padding, None)
+    }
+
+    pub(crate) fn new_server_with_limits<R, W>(
+        reader: R,
+        writer: W,
+        padding: Arc<PaddingFactory>,
+        max_streams_per_session: usize,
+        total_streams: Arc<Semaphore>,
+        inbound_bytes: Arc<InboundByteBudget>,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::new_server_with_policy(
+            reader,
+            writer,
+            padding,
+            Some(ServerStreamLimits {
+                per_session: Arc::new(Semaphore::new(max_streams_per_session)),
+                total: total_streams,
+                inbound_bytes,
+                flows: ServerFlowRegistry::new(),
+            }),
+        )
+    }
+
+    fn new_server_with_policy<R, W>(
+        reader: R,
+        writer: W,
+        padding: Arc<PaddingFactory>,
+        server_stream_limits: Option<ServerStreamLimits>,
+    ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
@@ -210,7 +279,9 @@ impl Session {
             received_settings: std::sync::atomic::AtomicBool::new(false),
             settings_lock: tokio::sync::Mutex::new(()),
             last_peer_stream_id: std::sync::atomic::AtomicU32::new(0),
+            last_rejected_stream_id: std::sync::atomic::AtomicU32::new(0),
             shutdown: watch::channel(false).1,
+            server_stream_limits,
             padding: Arc::new(RwLock::new(padding)),
             is_client: false,
             send_padding: false,
@@ -237,6 +308,8 @@ impl Session {
     }
 
     fn reject_stream_during_shutdown(&self, stream_id: u32) {
+        self.last_rejected_stream_id
+            .fetch_max(stream_id, std::sync::atomic::Ordering::Relaxed);
         let frame = if self.peer_version.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
             Frame::with_data(
                 Command::SynAck,
@@ -251,6 +324,27 @@ impl Session {
                 session_id = self.id,
                 stream_id,
                 "Could not queue a stream rejection while the server is draining"
+            );
+        }
+    }
+
+    fn reject_stream_limit(&self, stream_id: u32) {
+        self.last_rejected_stream_id
+            .fetch_max(stream_id, std::sync::atomic::Ordering::Relaxed);
+        let frame = if self.peer_version.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+            Frame::with_data(
+                Command::SynAck,
+                stream_id,
+                Bytes::from_static(b"server stream limit reached"),
+            )
+        } else {
+            Frame::control(Command::Fin, stream_id)
+        };
+        if self.control_frame_tx.try_send(frame).is_err() {
+            tracing::debug!(
+                session_id = self.id,
+                stream_id,
+                "Could not queue a stream-limit rejection"
             );
         }
     }
@@ -296,6 +390,9 @@ impl Session {
         self.is_closed
             .store(true, std::sync::atomic::Ordering::Release);
         self.close_notify.send_replace(true);
+        if let Some(limits) = &self.server_stream_limits {
+            limits.flows.cancel_all();
+        }
 
         // A close notification means cancellation has started, not that cleanup
         // has finished. Serialize concurrent closers and leave this false if a
@@ -319,7 +416,7 @@ impl Session {
             for (_, stream) in streams.drain() {
                 // No await between removal and marking closed: cancellation
                 // must not strand externally held stream handles.
-                stream.close_locally(AnyTlsError::SessionClosed);
+                stream.close_after_session();
             }
         }
         self.stream_receive_tx.write().await.clear();
@@ -533,7 +630,7 @@ impl Session {
                     data_len
                 );
 
-                let tx = {
+                let receiver = {
                     let receive_map = self.stream_receive_tx.read().await;
                     tracing::trace!(
                         session_id = session_id,
@@ -542,17 +639,20 @@ impl Session {
                     );
 
                     match receive_map.get(&frame.stream_id) {
-                        Some(tx) => {
+                        Some(receiver) => {
                             tracing::trace!(
                                 session_id = session_id,
                                 "[Session] handle_frame: Found receiver for stream {}, sending {} bytes",
                                 frame.stream_id,
                                 data_len
                             );
-                            Some(tx.clone())
+                            Some(receiver.clone())
                         }
                         None => {
-                            if !*self.shutdown.borrow() {
+                            let rejected_through = self
+                                .last_rejected_stream_id
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            if !*self.shutdown.borrow() && frame.stream_id > rejected_through {
                                 tracing::warn!(
                                     session_id = session_id,
                                     "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
@@ -571,43 +671,58 @@ impl Session {
                 );
 
                 let stream = self.streams.read().await.get(&frame.stream_id).cloned();
-                if let (Some(tx), Some(stream)) = (tx, stream) {
+                if let (Some(receiver), Some(stream)) = (receiver, stream) {
                     if self.is_closed() {
                         return Err(AnyTlsError::SessionClosed);
                     }
-
-                    tokio::select! {
-                        biased;
-                        _ = stream.closed() => {},
-                        result = tx.send(frame.data) => {
-                            match result {
-                                Ok(_) => {
+                    match receiver {
+                        StreamReceiver::Flow(flow) => match flow.enqueue(frame.data) {
+                            EnqueueResult::Queued | EnqueueResult::Closed => {}
+                            EnqueueResult::LimitExceeded => {
+                                tracing::debug!(
+                                    session_id,
+                                    stream_id = frame.stream_id,
+                                    data_len,
+                                    "Closing stream after inbound flow budget was exhausted"
+                                );
+                                stream.terminate_overload();
+                            }
+                        },
+                        StreamReceiver::Channel(tx) => {
+                            tokio::select! {
+                                biased;
+                                _ = stream.closed() => {},
+                                result = tx.send(frame.data) => {
+                                    match result {
+                                        Ok(_) => {
+                                            tracing::debug!(
+                                                session_id = session_id,
+                                                "[Session] handle_frame: Successfully sent {} bytes to stream {} via channel",
+                                                data_len,
+                                                frame.stream_id
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                session_id = session_id,
+                                                "[Session] handle_frame: Failed to send {} bytes to stream {} via channel: {}",
+                                                data_len,
+                                                frame.stream_id,
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                                _ = self.closed() => {
                                     tracing::debug!(
                                         session_id = session_id,
-                                        "[Session] handle_frame: Successfully sent {} bytes to stream {} via channel",
+                                        "[Session] handle_frame: Session closed while sending {} bytes to stream {}",
                                         data_len,
                                         frame.stream_id
                                     );
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        session_id = session_id,
-                                        "[Session] handle_frame: Failed to send {} bytes to stream {} via channel: {}",
-                                        data_len,
-                                        frame.stream_id,
-                                        e
-                                    );
+                                    return Err(AnyTlsError::SessionClosed);
                                 }
                             }
-                        }
-                        _ = self.closed() => {
-                            tracing::debug!(
-                                session_id = session_id,
-                                "[Session] handle_frame: Session closed while sending {} bytes to stream {}",
-                                data_len,
-                                frame.stream_id
-                            );
-                            return Err(AnyTlsError::SessionClosed);
                         }
                     }
                 }
@@ -645,11 +760,25 @@ impl Session {
                         "[Session] Received SYN for stream {} (server side)",
                         stream_id
                     );
-
-                    let (receive_tx, receive_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-
-                    // 创建 StreamReader
-                    let reader = crate::session::StreamReader::new(stream_id, receive_rx);
+                    let (reader, receiver) = if let Some(limits) = &self.server_stream_limits {
+                        let Some(admission) =
+                            StreamAdmission::acquire(&limits.per_session, &limits.total)
+                        else {
+                            self.reject_stream_limit(stream_id);
+                            return Ok(());
+                        };
+                        let flow = InboundFlow::new(limits.inbound_bytes.clone(), Some(admission));
+                        (
+                            crate::session::StreamReader::new_with_flow(stream_id, flow.clone()),
+                            StreamReceiver::Flow(flow),
+                        )
+                    } else {
+                        let (receive_tx, receive_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+                        (
+                            crate::session::StreamReader::new(stream_id, receive_rx),
+                            StreamReceiver::Channel(receive_tx),
+                        )
+                    };
 
                     // Server side: create stream without waiting for SYNACK
                     // The receiver is discarded since server doesn't need it
@@ -657,8 +786,13 @@ impl Session {
                         Stream::new(stream_id, reader, self.stream_data_tx.clone());
 
                     let stream = Arc::new(stream);
+                    if let (Some(limits), StreamReceiver::Flow(flow)) =
+                        (&self.server_stream_limits, &receiver)
+                    {
+                        limits.flows.register(&stream, flow);
+                    }
 
-                    self.register_stream(stream_id, stream.clone(), receive_tx)
+                    self.register_stream(stream_id, stream.clone(), receiver)
                         .await?;
 
                     tracing::trace!(
@@ -937,8 +1071,12 @@ impl Session {
 
         let stream = Arc::new(stream);
 
-        self.register_stream(stream_id, stream.clone(), receive_tx)
-            .await?;
+        self.register_stream(
+            stream_id,
+            stream.clone(),
+            StreamReceiver::Channel(receive_tx),
+        )
+        .await?;
 
         tracing::trace!("[Session] Stream {} stored in session", stream_id);
 
@@ -966,18 +1104,18 @@ impl Session {
         &self,
         stream_id: u32,
         stream: Arc<Stream>,
-        receive_tx: mpsc::Sender<Bytes>,
+        receiver: StreamReceiver,
     ) -> Result<()> {
         // Serialize registration with close() draining the map. An early
         // is_closed() check alone can leave a stream behind after that drain.
         let mut streams = self.streams.write().await;
         if self.is_closed() {
-            stream.close_locally(AnyTlsError::SessionClosed);
+            stream.close_after_session();
             return Err(AnyTlsError::SessionClosed);
         }
         let mut receive_map = self.stream_receive_tx.write().await;
         streams.insert(stream_id, stream);
-        receive_map.insert(stream_id, receive_tx);
+        receive_map.insert(stream_id, receiver);
         Ok(())
     }
 
@@ -1512,15 +1650,20 @@ impl Session {
                         "[Session] process_stream_data: closing stream {} (FIN)",
                         stream_id
                     );
-                    let stream = self.streams.write().await.remove(&stream_id);
-                    if let Some(stream) = &stream {
-                        stream
-                            .close_locally(AnyTlsError::Io(std::io::ErrorKind::BrokenPipe.into()));
+                    let (removed, release_admission) = {
+                        let mut streams = self.streams.write().await;
+                        let release_admission = streams
+                            .get(&stream_id)
+                            .map(|stream| stream.admission_release_guard());
+                        (streams.remove(&stream_id), release_admission)
+                    };
+                    let _release_admission = release_admission;
+                    if let Some(stream) = &removed {
+                        stream.prepare_fin_write();
                     }
                     self.stream_receive_tx.write().await.remove(&stream_id);
-                    if stream.is_some() {
-                        self.write_control_frame(Frame::control(Command::Fin, stream_id))
-                            .await?;
+                    if let Some(stream) = removed {
+                        stream.write_terminal_fin(self).await?;
                     }
                 }
                 Outgoing::Stream(Some((stream_id, data))) => {
@@ -1532,11 +1675,6 @@ impl Session {
                         );
                         break;
                     }
-                    // The peer may have closed while data was queued. A FIN
-                    // closes both directions and must not be answered with data.
-                    if !self.streams.read().await.contains_key(&stream_id) {
-                        continue;
-                    }
                     let data_len = data.len();
                     tracing::debug!(
                         session_id = session_id,
@@ -1546,9 +1684,16 @@ impl Session {
                         iteration
                     );
                     // Send data frame
-                    let write_result = self.write_data_frame(stream_id, data).await;
+                    let stream = {
+                        let streams = self.streams.read().await;
+                        streams.get(&stream_id).cloned()
+                    };
+                    let Some(stream) = stream else {
+                        continue;
+                    };
+                    let write_result = stream.write_data_if_open(self, data).await;
                     match write_result {
-                        Ok(_) => {
+                        Ok(true) => {
                             total_bytes_out += data_len;
                             tracing::debug!(
                                 session_id = session_id,
@@ -1557,6 +1702,7 @@ impl Session {
                                 iteration
                             );
                         }
+                        Ok(false) => {}
                         Err(e) => {
                             tracing::error!(
                                 session_id = session_id,
@@ -1693,6 +1839,85 @@ mod tests {
         drop(receive_guard);
         session.close().await.unwrap();
         assert!(stream.is_closed());
+    }
+
+    #[tokio::test]
+    async fn session_close_reaches_stream_while_its_shared_transport_write_is_blocked() {
+        let (wire_writer, mut wire_reader) = duplex(128);
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            wire_writer,
+            create_test_padding(),
+        ));
+        session
+            .handle_frame(Frame::with_data(
+                Command::Settings,
+                0,
+                Bytes::from_static(b"v=2"),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(wire_reader.read(&mut [0; 256]).await.unwrap(), 0);
+        session
+            .handle_frame(Frame::control(Command::Syn, 1))
+            .await
+            .unwrap();
+        session
+            .writer
+            .lock()
+            .await
+            .write_all(&[0; 128])
+            .await
+            .unwrap();
+        let stream = session.streams.read().await.get(&1).unwrap().clone();
+        stream
+            .send_data(Bytes::from_static(b"pending output"))
+            .await
+            .unwrap();
+        let processor = tokio::spawn({
+            let session = session.clone();
+            async move { session.process_stream_data().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if session.writer.try_lock().is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stream processor should be blocked while writing the frame");
+
+        let closing = tokio::spawn({
+            let session = session.clone();
+            async move { session.close().await }
+        });
+        tokio::time::timeout(Duration::from_millis(100), stream.closed())
+            .await
+            .expect("close should not wait for the blocked writer to release the stream map");
+
+        let drain = tokio::spawn(async move {
+            let mut buffer = [0; 256];
+            while wire_reader.read(&mut buffer).await.unwrap_or(0) > 0 {}
+        });
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let processor_result = tokio::time::timeout(Duration::from_secs(2), processor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            processor_result,
+            Ok(()) | Err(AnyTlsError::SessionClosed)
+        ));
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

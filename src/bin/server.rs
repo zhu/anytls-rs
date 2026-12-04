@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use anytls_rs::padding::PaddingFactory;
-use anytls_rs::server::Server;
+use anytls_rs::server::{DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_SESSION, Server};
 use anytls_rs::util::{
     CertReloader, CertReloaderConfig, StringMap, create_server_config, set_custom_dns_servers,
 };
@@ -43,6 +43,8 @@ async fn run() -> Result<()> {
     let mut expiry_warning_days: u64 = 30;
     let mut dns_servers: Vec<String> = Vec::new();
     let mut max_connections = 1024;
+    let mut max_streams_per_session = DEFAULT_MAX_STREAMS_PER_SESSION;
+    let mut max_streams = DEFAULT_MAX_STREAMS;
     let mut handshake_timeout_secs = 15;
     let mut drain_timeout_secs: u64 = 30;
 
@@ -125,6 +127,17 @@ async fn run() -> Result<()> {
                     .context("Expected seconds after --handshake-timeout")?;
                 handshake_timeout_secs = parse_u64(&value, "--handshake-timeout")?;
             }
+            "--max-streams" | "--max-streams-per-session" => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("Expected count after {arg}"))?;
+                let count = parse_usize(&value, &arg)?;
+                if arg == "--max-streams" {
+                    max_streams = count;
+                } else {
+                    max_streams_per_session = count;
+                }
+            }
             "--drain-timeout" => {
                 drain_timeout_secs = args
                     .next()
@@ -159,6 +172,12 @@ async fn run() -> Result<()> {
                 println!("  -M, --min-idle-session COUNT            Hint for clients (default: 1)");
                 println!(
                     "      --max-connections COUNT  Maximum live TLS sessions (default: 1024)"
+                );
+                println!(
+                    "      --max-streams COUNT     Concurrent proxy streams across all sessions (default: {DEFAULT_MAX_STREAMS})"
+                );
+                println!(
+                    "      --max-streams-per-session COUNT  Concurrent proxy streams per TLS session (default: {DEFAULT_MAX_STREAMS_PER_SESSION})"
                 );
                 println!(
                     "      --handshake-timeout SECS  Combined TLS/auth deadline (default: 15)"
@@ -291,7 +310,8 @@ async fn run() -> Result<()> {
     // Create and start server
     let server =
         Server::new_with_reloadable_tls(&password, tls_acceptor_ref, padding, server_settings)
-            .with_connection_limits(max_connections, Duration::from_secs(handshake_timeout_secs))?;
+            .with_connection_limits(max_connections, Duration::from_secs(handshake_timeout_secs))?
+            .with_stream_limits(max_streams_per_session, max_streams)?;
 
     if let Some(ref reloader) = cert_reloader {
         if watch_cert {

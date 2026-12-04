@@ -3,8 +3,10 @@
 //! 负责从 Session 接收数据并提供给上层读取
 //! 与 Stream 的写入操作完全分离
 
+use crate::session::flow_control::InboundFlow;
 use bytes::Bytes;
 use std::io;
+use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 /// StreamReader 管理单个流的读取状态
@@ -19,7 +21,10 @@ pub struct StreamReader {
 
     /// 从 Session 接收数据的 channel
     /// 注意：recv() 是 async 方法，需要 &mut self
-    reader_rx: mpsc::Receiver<Bytes>,
+    reader_rx: Option<mpsc::Receiver<Bytes>>,
+
+    /// Server-side queue with byte accounting and non-blocking writes.
+    flow: Option<Arc<InboundFlow>>,
 
     /// 缓冲不完整的数据
     /// 当 read buffer 小于接收到的数据时使用
@@ -29,6 +34,9 @@ pub struct StreamReader {
     eof: bool,
 
     close_notify: Option<watch::Receiver<bool>>,
+
+    /// Built-in TCP and UDP relays acknowledge bytes after target delivery.
+    target_delivery: bool,
 }
 
 impl StreamReader {
@@ -36,11 +44,33 @@ impl StreamReader {
     pub fn new(id: u32, reader_rx: mpsc::Receiver<Bytes>) -> Self {
         Self {
             id,
-            reader_rx,
+            reader_rx: Some(reader_rx),
+            flow: None,
             reader_buffer: Vec::new(),
             eof: false,
             close_notify: None,
+            target_delivery: false,
         }
+    }
+
+    pub(crate) fn new_with_flow(id: u32, flow: Arc<InboundFlow>) -> Self {
+        Self {
+            id,
+            reader_rx: None,
+            flow: Some(flow),
+            reader_buffer: Vec::new(),
+            eof: false,
+            close_notify: None,
+            target_delivery: false,
+        }
+    }
+
+    pub(crate) fn flow(&self) -> Option<Arc<InboundFlow>> {
+        self.flow.clone()
+    }
+
+    pub(crate) fn set_target_delivery(&mut self) {
+        self.target_delivery = true;
     }
 
     pub(crate) fn set_close_notification(&mut self, close_notify: watch::Receiver<bool>) {
@@ -56,6 +86,16 @@ impl StreamReader {
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if let Some(flow) = &self.flow {
+            if self.eof {
+                return Ok(0);
+            }
+            let amount = flow.read(buf, self.target_delivery).await?;
+            if amount == 0 {
+                self.eof = true;
+            }
+            return Ok(amount);
         }
         // 1. 先检查 EOF
         if self.eof && self.reader_buffer.is_empty() {
@@ -84,14 +124,19 @@ impl StreamReader {
             let data = if let Some(closed) = self.close_notify.as_mut() {
                 tokio::select! {
                     biased;
-                    data = self.reader_rx.recv() => data,
+                    data = self.reader_rx.as_mut().expect("channel reader missing").recv() => data,
                     _ = async { let _ = closed.wait_for(|closed| *closed).await; } => {
-                        self.reader_rx.close();
-                        self.reader_rx.recv().await
+                        let reader = self.reader_rx.as_mut().expect("channel reader missing");
+                        reader.close();
+                        reader.recv().await
                     }
                 }
             } else {
-                self.reader_rx.recv().await
+                self.reader_rx
+                    .as_mut()
+                    .expect("channel reader missing")
+                    .recv()
+                    .await
             };
             match data {
                 Some(data) if data.is_empty() => continue,
@@ -121,7 +166,9 @@ impl StreamReader {
 
     /// 获取缓冲区大小（用于诊断）
     pub fn buffer_len(&self) -> usize {
-        self.reader_buffer.len()
+        self.flow
+            .as_ref()
+            .map_or(self.reader_buffer.len(), |flow| flow.pending_bytes())
     }
 
     /// 精确读取指定数量的字节（辅助方法）

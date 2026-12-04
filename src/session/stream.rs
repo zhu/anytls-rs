@@ -2,16 +2,33 @@
 //!
 //! Stream provides a duplex communication channel that implements AsyncRead and AsyncWrite
 
+use crate::protocol::{Command, Frame};
 use crate::session::StreamReader;
+use crate::session::flow_control::{InboundFlow, StreamAdmission};
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
+
+pub(crate) struct AdmissionReleaseGuard(Option<Arc<InboundFlow>>);
+
+impl AdmissionReleaseGuard {
+    pub(crate) fn new(flow: Option<Arc<InboundFlow>>) -> Self {
+        Self(flow)
+    }
+}
+
+impl Drop for AdmissionReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(flow) = &self.0 {
+            flow.release_admission();
+        }
+    }
+}
 
 /// Stream represents a single data stream within a Session
 /// It implements AsyncRead and AsyncWrite to be used as a connection
@@ -35,6 +52,17 @@ pub struct Stream {
     // Guards the one-shot stream-close sentinel so a FIN is emitted at most
     // once regardless of how many times `close()`/`poll_shutdown` fire.
     fin_sent: Arc<AtomicBool>,
+
+    // Server streams coordinate every stream-scoped frame with terminal FIN.
+    // A control/data frame already holding this gate finishes before FIN;
+    // later frames observe output_terminated and are discarded.
+    outbound_gate: tokio::sync::Mutex<()>,
+    output_terminated: AtomicBool,
+    abort_output: AtomicBool,
+    overload_termination: AtomicBool,
+    peer_fin: AtomicBool,
+    overload_notify: watch::Sender<bool>,
+    inbound_flow: Option<Arc<InboundFlow>>,
 }
 
 impl Stream {
@@ -52,8 +80,10 @@ impl Stream {
         mut reader: StreamReader,
         writer_tx: mpsc::Sender<(u32, Bytes)>,
     ) -> (Self, oneshot::Receiver<Result<()>>) {
+        let inbound_flow = reader.flow();
         let (synack_tx, synack_rx) = oneshot::channel();
         let (close_notify, close_rx) = watch::channel(false);
+        let (overload_notify, _) = watch::channel(false);
         reader.set_close_notification(close_rx);
 
         let stream = Self {
@@ -64,6 +94,13 @@ impl Stream {
             is_closed: Arc::new(AtomicBool::new(false)),
             close_notify,
             fin_sent: Arc::new(AtomicBool::new(false)),
+            outbound_gate: tokio::sync::Mutex::new(()),
+            output_terminated: AtomicBool::new(false),
+            abort_output: AtomicBool::new(false),
+            overload_termination: AtomicBool::new(false),
+            peer_fin: AtomicBool::new(false),
+            overload_notify,
+            inbound_flow,
         };
 
         (stream, synack_rx)
@@ -89,10 +126,180 @@ impl Stream {
         self.finish_synack(Err(error));
     }
 
-    /// Close after a peer FIN or session failure, without echoing a FIN.
+    /// Close after a peer FIN, preserving queued input for the existing drain.
     pub(crate) fn close_locally(&self, error: AnyTlsError) {
+        self.peer_fin.store(true, Ordering::Release);
+        self.output_terminated.store(true, Ordering::Release);
         self.fin_sent.store(true, Ordering::Release);
         self.mark_closed(error);
+        if let Some(flow) = &self.inbound_flow {
+            flow.cancel_terminal_waiters();
+            flow.close_gracefully();
+            let flow = flow.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::select! {
+                        _ = flow.wait_for_admission_release() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                            flow.abort();
+                            flow.release_admission();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Terminate a stream because its input exceeded the bounded flow budget.
+    pub(crate) fn terminate_overload(&self) {
+        self.abort_output.store(true, Ordering::Release);
+        self.overload_termination.store(true, Ordering::Release);
+        self.overload_notify.send_replace(true);
+        if let Some(flow) = &self.inbound_flow {
+            flow.abort();
+        }
+        self.mark_closed(AnyTlsError::Protocol(
+            "stream exceeded server flow limits".into(),
+        ));
+        self.enqueue_fin();
+    }
+
+    /// Close all stream resources after the session itself has ended.
+    pub(crate) fn close_after_session(&self) {
+        self.output_terminated.store(true, Ordering::Release);
+        self.abort_output.store(true, Ordering::Release);
+        if let Some(flow) = &self.inbound_flow {
+            flow.cancel_terminal_waiters();
+            flow.abort();
+            flow.release_admission();
+        }
+        self.mark_closed(AnyTlsError::SessionClosed);
+        self.fin_sent.store(true, Ordering::Release);
+    }
+
+    /// Complete a locally requested close after its final FIN is written.
+    pub(crate) fn close_after_fin_write(&self) {
+        self.output_terminated.store(true, Ordering::Release);
+        self.abort_output.store(true, Ordering::Release);
+        if let Some(flow) = &self.inbound_flow {
+            flow.abort();
+            flow.release_admission();
+        }
+        self.mark_closed(AnyTlsError::Io(std::io::ErrorKind::BrokenPipe.into()));
+    }
+
+    pub(crate) fn prepare_fin_write(&self) {
+        self.abort_output.store(true, Ordering::Release);
+        if let Some(flow) = &self.inbound_flow {
+            flow.abort();
+        }
+        self.mark_closed(AnyTlsError::Io(std::io::ErrorKind::BrokenPipe.into()));
+    }
+
+    pub(crate) fn release_admission(&self) {
+        if let Some(flow) = &self.inbound_flow {
+            flow.release_admission();
+        }
+    }
+
+    pub(crate) fn admission_release_guard(&self) -> AdmissionReleaseGuard {
+        AdmissionReleaseGuard::new(self.inbound_flow.clone())
+    }
+
+    pub(crate) fn admission_lease(&self) -> Option<StreamAdmission> {
+        self.inbound_flow
+            .as_ref()
+            .and_then(|flow| flow.admission_lease())
+    }
+
+    pub(crate) async fn wait_for_admission_release(&self) {
+        if let Some(flow) = &self.inbound_flow {
+            flow.wait_for_admission_release().await;
+        }
+    }
+
+    pub(crate) fn is_overloaded(&self) -> bool {
+        self.overload_termination.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn peer_fin_drain_expired(&self) -> bool {
+        self.peer_fin.load(Ordering::Acquire)
+            && self
+                .inbound_flow
+                .as_ref()
+                .is_some_and(|flow| flow.is_aborted())
+    }
+
+    pub(crate) async fn overloaded(&self) {
+        let mut overloaded = self.overload_notify.subscribe();
+        let _ = overloaded.wait_for(|overloaded| *overloaded).await;
+    }
+
+    pub(crate) async fn wait_until_slow(&self) -> bool {
+        match &self.inbound_flow {
+            Some(flow) => flow.wait_until_slow().await,
+            None => false,
+        }
+    }
+
+    pub(crate) async fn set_target_delivery_input(&self) {
+        self.reader.lock().await.set_target_delivery();
+    }
+
+    pub(crate) fn acknowledge_input_delivery(&self, amount: usize) {
+        if let Some(flow) = &self.inbound_flow {
+            flow.acknowledge_delivery(amount);
+        }
+    }
+
+    pub(crate) fn acknowledge_all_input_delivery(&self) {
+        if let Some(flow) = &self.inbound_flow {
+            flow.acknowledge_all_delivery();
+        }
+    }
+
+    pub(crate) async fn write_control_if_open(
+        &self,
+        session: &crate::session::Session,
+        frame: Frame,
+    ) -> Result<bool> {
+        let _gate = self.outbound_gate.lock().await;
+        if self.output_terminated.load(Ordering::Acquire)
+            || self.abort_output.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        session.write_control_frame(frame).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn write_data_if_open(
+        &self,
+        session: &crate::session::Session,
+        data: Bytes,
+    ) -> Result<bool> {
+        let _gate = self.outbound_gate.lock().await;
+        if self.output_terminated.load(Ordering::Acquire)
+            || self.abort_output.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        session.write_data_frame(self.id, data).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn write_terminal_fin(&self, session: &crate::session::Session) -> Result<()> {
+        let _release_on_cancel = AdmissionReleaseGuard(self.inbound_flow.clone());
+        let _gate = self.outbound_gate.lock().await;
+        self.output_terminated.store(true, Ordering::Release);
+        let fin = Frame::control(Command::Fin, self.id);
+        if self.overload_termination.load(Ordering::Acquire) {
+            session.write_frame(fin).await?;
+        } else {
+            session.write_control_frame(fin).await?;
+        }
+        self.close_after_fin_write();
+        Ok(())
     }
 
     /// Wait for local, remote, or session closure, without losing early closes.
@@ -117,6 +324,10 @@ impl Stream {
         self.is_closed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn has_peer_fin(&self) -> bool {
+        self.peer_fin.load(Ordering::Acquire)
+    }
+
     /// Close this stream and enqueue its FIN after all previously queued data.
     ///
     /// Signals the owning session to emit a `Fin` frame for this stream id and
@@ -127,7 +338,23 @@ impl Stream {
     /// Synchronous and idempotent, so it is safe to call from `poll_shutdown`
     /// or a `Drop` impl on a wrapper type.
     pub fn close(&self) {
+        if let Some(flow) = &self.inbound_flow {
+            flow.abort();
+        }
         self.mark_closed(AnyTlsError::Io(std::io::ErrorKind::BrokenPipe.into()));
+        if self.peer_fin.load(Ordering::Acquire) {
+            self.release_admission();
+            return;
+        }
+        self.enqueue_fin();
+    }
+
+    fn enqueue_fin(&self) {
+        let admission_lease = self.admission_lease();
+        if self.inbound_flow.is_some() && admission_lease.is_none() {
+            self.fin_sent.store(true, Ordering::Release);
+            return;
+        }
         if self
             .fin_sent
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -142,8 +369,20 @@ impl Stream {
             Err(mpsc::error::TrySendError::Full(fin)) => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let writer_tx = self.writer_tx.clone();
+                    let cancellation = self
+                        .inbound_flow
+                        .as_ref()
+                        .map(|flow| flow.terminal_cancellation());
                     handle.spawn(async move {
-                        let _ = writer_tx.send(fin).await;
+                        let _admission_lease = admission_lease;
+                        if let Some(mut cancellation) = cancellation {
+                            tokio::select! {
+                                _ = cancellation.wait_for(|cancelled| *cancelled) => {},
+                                _ = writer_tx.send(fin) => {},
+                            }
+                        } else {
+                            let _ = writer_tx.send(fin).await;
+                        }
                     });
                 } else {
                     self.fin_sent.store(false, Ordering::Release);
@@ -309,7 +548,14 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Some(flow) = &self.inbound_flow {
+            flow.abort();
+        }
         self.mark_closed(AnyTlsError::Io(std::io::ErrorKind::BrokenPipe.into()));
+        if self.peer_fin.load(Ordering::Acquire) {
+            self.release_admission();
+            return Poll::Ready(Ok(()));
+        }
         if self.fin_sent.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
@@ -323,8 +569,19 @@ impl AsyncWrite for Stream {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let writer_tx = self.writer_tx.clone();
                     let waker = cx.waker().clone();
+                    let cancellation = self
+                        .inbound_flow
+                        .as_ref()
+                        .map(|flow| flow.terminal_cancellation());
                     handle.spawn(async move {
-                        let _ = writer_tx.reserve().await;
+                        if let Some(mut cancellation) = cancellation {
+                            tokio::select! {
+                                _ = cancellation.wait_for(|cancelled| *cancelled) => {},
+                                _ = writer_tx.reserve() => {},
+                            }
+                        } else {
+                            let _ = writer_tx.reserve().await;
+                        }
                         waker.wake();
                     });
                 } else {
@@ -340,6 +597,7 @@ impl AsyncWrite for Stream {
 mod tests {
     use super::*;
     use crate::session::StreamReader;
+    use crate::session::flow_control::InboundByteBudget;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -366,6 +624,58 @@ mod tests {
             0
         );
         assert!(rx.try_recv().is_err(), "a received FIN must not be echoed");
+    }
+
+    #[tokio::test]
+    async fn local_close_aborts_and_wakes_a_flow_controlled_reader() {
+        let (writer, _receiver) = mpsc::channel(1);
+        let flow = InboundFlow::new(Arc::new(InboundByteBudget::default()), None);
+        let (stream, _) = Stream::new(1, StreamReader::new_with_flow(1, flow), writer);
+        let stream = Arc::new(stream);
+        let reading = tokio::spawn({
+            let stream = stream.clone();
+            async move { stream.reader().lock().await.read(&mut [0; 1]).await }
+        });
+        tokio::task::yield_now().await;
+
+        stream.close();
+
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), reading)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn session_cancellation_releases_a_backpressured_terminal_fin_lease() {
+        let per_session = Arc::new(tokio::sync::Semaphore::new(1));
+        let total = Arc::new(tokio::sync::Semaphore::new(1));
+        let admission = StreamAdmission::acquire(&per_session, &total).unwrap();
+        let flow = InboundFlow::new(Arc::new(InboundByteBudget::default()), Some(admission));
+        let (writer, _receiver) = mpsc::channel(1);
+        writer
+            .send((9, Bytes::from_static(b"queued")))
+            .await
+            .unwrap();
+        let (stream, _) = Stream::new(1, StreamReader::new_with_flow(1, flow), writer);
+
+        stream.close();
+        assert_eq!(per_session.available_permits(), 0);
+        assert_eq!(total.available_permits(), 0);
+
+        stream.close_after_session();
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            while per_session.available_permits() == 0 || total.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session cancellation should cancel the queued FIN sender and release its lease");
+        assert!(stream.is_closed());
     }
 
     #[tokio::test]

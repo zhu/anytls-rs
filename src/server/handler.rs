@@ -113,6 +113,7 @@ async fn handle_proxy_stream(stream: Arc<Stream>, session: Arc<Session>) -> Resu
                 }).await.map_err(|_| AnyTlsError::Protocol(format!("Connection timeout (15s) to {}:{}", destination.addr, destination.port)))?
             }).await?;
             configure_tcp_stream(&outbound, &format!("{}:{}", destination.addr, destination.port));
+            stream.set_target_delivery_input().await;
             if peer_version >= 2 && !stream.is_closed() {
                 finish_control_frame(&stream, &session, &mut close_deadline,
                     Frame::control(Command::SynAck, stream_id)).await?;
@@ -157,6 +158,7 @@ async fn run_stream_operation<T>(
         tokio::select! {
             biased;
             _ = session.closed() => return Err(AnyTlsError::SessionClosed),
+            _ = stream.overloaded() => return Err(AnyTlsError::SessionClosed),
             _ = stream.closed(), if deadline.is_none() => {
                 *close_deadline = Some(Instant::now() + Duration::from_secs(1));
             }
@@ -183,7 +185,7 @@ async fn finish_control_frame(
     close_deadline: &mut Option<Instant>,
     frame: Frame,
 ) -> Result<()> {
-    let write = session.write_control_frame(frame);
+    let write = stream.write_control_if_open(session, frame);
     tokio::pin!(write);
     loop {
         tokio::select! {
@@ -191,7 +193,7 @@ async fn finish_control_frame(
             _ = stream.closed(), if close_deadline.is_none() => {
                 *close_deadline = Some(Instant::now() + Duration::from_secs(1));
             }
-            result = &mut write => return result,
+            result = &mut write => return result.map(|_| ()),
         }
     }
 }
@@ -400,7 +402,19 @@ async fn proxy_tcp_connection_data_forwarding(
                     outbound_write.shutdown().await?;
                     return Ok::<_, AnyTlsError>(());
                 }
-                outbound_write.write_all(&buffer[..n]).await?;
+                let mut written = 0;
+                while written < n {
+                    let amount = outbound_write.write(&buffer[written..n]).await?;
+                    if amount == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "target accepted no TCP payload bytes",
+                        )
+                        .into());
+                    }
+                    stream.acknowledge_input_delivery(amount);
+                    written += amount;
+                }
                 bytes_to_outbound += n as u64;
             }
         };
@@ -436,10 +450,46 @@ async fn proxy_tcp_connection_data_forwarding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::padding::PaddingFactory;
     use crate::session::StreamReader;
+    use crate::session::flow_control::{InboundByteBudget, InboundFlow};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{empty, sink};
     use tokio::net::{TcpListener, TcpSocket};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn overload_cancels_stream_operation_without_peer_fin_drain_delay() {
+        let (writer, _outgoing) = mpsc::channel(1);
+        let flow = InboundFlow::new(Arc::new(InboundByteBudget::default()), None);
+        let (stream, _) = Stream::new(1, StreamReader::new_with_flow(1, flow), writer);
+        let session = Session::new_server(empty(), sink(), PaddingFactory::default());
+        let mut close_deadline = None;
+        {
+            let operation = run_stream_operation(
+                &stream,
+                &session,
+                &mut close_deadline,
+                std::future::pending::<Result<()>>(),
+            );
+            tokio::pin!(operation);
+
+            assert!(
+                timeout(Duration::from_millis(20), &mut operation)
+                    .await
+                    .is_err()
+            );
+            stream.terminate_overload();
+
+            assert!(
+                timeout(Duration::from_millis(100), &mut operation)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert_eq!(close_deadline, None);
+    }
 
     #[tokio::test]
     async fn missing_and_truncated_socks_addresses_report_eof() {

@@ -140,6 +140,7 @@ anytls-rs/
 | `-l, --listen <ADDR>` | 监听地址（默认 `0.0.0.0:8443`） |
 | `-p, --password <PASSWORD>` / `--password-file <FILE>` | 选择一种方式提供非空共享密码 |
 | `--drain-timeout <SECS>` | 停止接入后等待现有流的期限，默认 30 秒，0 表示立即退出 |
+| `--max-streams-per-session <COUNT>` / `--max-streams <COUNT>` | 每个 TLS 会话及整个服务的并发代理流上限，默认分别为 16 和 256 |
 | `--cert <FILE>` / `--key <FILE>` | PEM 证书与私钥（可选，未指定则自动生成） |
 | `--watch-cert` | 启用证书文件监听，自动热重载 |
 | `--show-cert-info` | 启动时显示证书详细信息 |
