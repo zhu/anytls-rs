@@ -12,14 +12,52 @@ fn write_certificate(
     not_before_year: i32,
     not_after_year: i32,
 ) -> CertificateDer<'static> {
+    let (certificate_pem, private_key_pem, certificate) =
+        certificate_pair(not_before_year, not_after_year);
+    std::fs::write(&config.cert_path, certificate_pem).unwrap();
+    std::fs::write(&config.key_path, private_key_pem).unwrap();
+    certificate
+}
+
+fn certificate_pair(
+    not_before_year: i32,
+    not_after_year: i32,
+) -> (String, String, CertificateDer<'static>) {
     let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
     params.not_before = date_time_ymd(not_before_year, 1, 1);
     params.not_after = date_time_ymd(not_after_year, 1, 1);
     let key = KeyPair::generate().unwrap();
     let certificate = params.self_signed(&key).unwrap();
-    std::fs::write(&config.cert_path, certificate.pem()).unwrap();
-    std::fs::write(&config.key_path, key.serialize_pem()).unwrap();
-    certificate.der().clone()
+    (
+        certificate.pem(),
+        key.serialize_pem(),
+        certificate.der().clone(),
+    )
+}
+
+fn replace_file(path: &std::path::Path, contents: &str) {
+    let replacement = path.with_extension("new");
+    std::fs::write(&replacement, contents).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_file(path).unwrap();
+    std::fs::rename(replacement, path).unwrap();
+}
+
+#[cfg(unix)]
+fn replace_symlink(link: &std::path::Path, target: &std::path::Path) {
+    let replacement = link.with_extension("new");
+    std::os::unix::fs::symlink(target, &replacement).unwrap();
+    std::fs::rename(replacement, link).unwrap();
+}
+
+async fn wait_for_reload(reloader: &CertReloader, expected_count: u64) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while reloader.get_reload_count() < expected_count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("certificate watcher did not reload in time");
 }
 
 async fn assert_served_certificate(reloader: &CertReloader, expected: CertificateDer<'static>) {
@@ -105,4 +143,144 @@ async fn expired_reload_preserves_the_current_certificate() {
             .year(),
     );
     rejected_reload_keeps_active_certificate(year - 2, year - 1, "has expired").await;
+}
+
+#[tokio::test]
+async fn watcher_reloads_after_atomic_certificate_and_key_replacements_settle() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = CertReloaderConfig {
+        cert_path: directory.path().join("cert.pem"),
+        key_path: directory.path().join("key.pem"),
+        watch_enabled: true,
+        debounce_ms: 500,
+        ..Default::default()
+    };
+    let year = i32::from(
+        jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .year(),
+    );
+    write_certificate(&config, year - 1, year + 5);
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+    reloader.clone().start_watching().unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let startup_reload_count = reloader.get_reload_count();
+    let old_acceptor = reloader.get_acceptor();
+    std::fs::write(directory.path().join("unrelated.txt"), "ignore").unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    assert_eq!(reloader.get_reload_count(), startup_reload_count);
+
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 6);
+    replace_file(&config.cert_path, &certificate_pem);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    replace_file(&config.key_path, &private_key_pem);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(reloader.get_reload_count(), startup_reload_count);
+    assert!(Arc::ptr_eq(&old_acceptor, &reloader.get_acceptor()));
+    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    assert_served_certificate(&reloader, replacement).await;
+}
+
+#[tokio::test]
+async fn watcher_keeps_old_certificate_after_invalid_rotation_and_accepts_next_rotation() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = CertReloaderConfig {
+        cert_path: directory.path().join("cert.pem"),
+        key_path: directory.path().join("key.pem"),
+        watch_enabled: true,
+        debounce_ms: 150,
+        ..Default::default()
+    };
+    let year = i32::from(
+        jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .year(),
+    );
+    let original = write_certificate(&config, year - 1, year + 5);
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+    reloader.clone().start_watching().unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let startup_reload_count = reloader.get_reload_count();
+    let old_acceptor = reloader.get_acceptor();
+
+    let (invalid_certificate_pem, _, _) = certificate_pair(year - 1, year + 6);
+    replace_file(&config.cert_path, &invalid_certificate_pem);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(reloader.get_reload_count(), startup_reload_count);
+    assert!(Arc::ptr_eq(&old_acceptor, &reloader.get_acceptor()));
+    assert_served_certificate(&reloader, original).await;
+
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 7);
+    replace_file(&config.cert_path, &certificate_pem);
+    replace_file(&config.key_path, &private_key_pem);
+    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    assert_served_certificate(&reloader, replacement).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watcher_observes_symlink_target_writes_and_atomic_replacements() {
+    let directory = tempfile::tempdir().unwrap();
+    let links = directory.path().join("links");
+    let targets = directory.path().join("targets");
+    std::fs::create_dir(&links).unwrap();
+    std::fs::create_dir(&targets).unwrap();
+
+    let config = CertReloaderConfig {
+        cert_path: links.join("cert.pem"),
+        key_path: links.join("key.pem"),
+        watch_enabled: true,
+        debounce_ms: 200,
+        ..Default::default()
+    };
+    let year = i32::from(
+        jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .year(),
+    );
+    let (certificate_pem, private_key_pem, _) = certificate_pair(year - 1, year + 5);
+    let target_cert = targets.join("cert.pem");
+    let target_key = targets.join("key.pem");
+    std::fs::write(&target_cert, certificate_pem).unwrap();
+    std::fs::write(&target_key, private_key_pem).unwrap();
+    std::os::unix::fs::symlink(&target_cert, &config.cert_path).unwrap();
+    std::os::unix::fs::symlink(&target_key, &config.key_path).unwrap();
+
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+    reloader.clone().start_watching().unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let startup_reload_count = reloader.get_reload_count();
+
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 6);
+    std::fs::write(&target_cert, certificate_pem).unwrap();
+    std::fs::write(&target_key, private_key_pem).unwrap();
+
+    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    assert_served_certificate(&reloader, replacement).await;
+
+    let replacement_targets = directory.path().join("replacement-targets");
+    std::fs::create_dir(&replacement_targets).unwrap();
+    let replacement_target_cert = replacement_targets.join("cert.pem");
+    let replacement_target_key = replacement_targets.join("key.pem");
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 7);
+    std::fs::write(&replacement_target_cert, certificate_pem).unwrap();
+    std::fs::write(&replacement_target_key, private_key_pem).unwrap();
+    replace_symlink(&config.cert_path, &replacement_target_cert);
+    replace_symlink(&config.key_path, &replacement_target_key);
+
+    wait_for_reload(&reloader, startup_reload_count + 2).await;
+    assert_served_certificate(&reloader, replacement).await;
+
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 8);
+    replace_file(&replacement_target_cert, &certificate_pem);
+    replace_file(&replacement_target_key, &private_key_pem);
+    wait_for_reload(&reloader, startup_reload_count + 3).await;
+    assert_served_certificate(&reloader, replacement).await;
+
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 9);
+    std::fs::write(&replacement_target_cert, certificate_pem).unwrap();
+    std::fs::write(&replacement_target_key, private_key_pem).unwrap();
+    wait_for_reload(&reloader, startup_reload_count + 4).await;
+    assert_served_certificate(&reloader, replacement).await;
 }

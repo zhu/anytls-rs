@@ -85,7 +85,7 @@ anytls-server \
 
 当 Let's Encrypt 证书自动续期后，AnyTLS 会：
 1. 检测到证书文件变化
-2. 等待防抖时间（避免频繁重载）
+2. 等证书和私钥的最后一次变更过去 500 毫秒，再读取两份文件
 3. 重新加载新证书
 4. 验证证书有效性
 5. 原子性切换到新证书
@@ -107,7 +107,7 @@ cp new-key.pem ./certs/server-key.pem
 
 # 服务器会自动检测并重载
 # 日志输出：
-# [INFO] File change detected, reloading...
+# [DEBUG] [CertReloader] Certificate files settled, reloading...
 # [INFO] Reloading certificate...
 # [INFO] Certificate changed: CN=old.example.com -> CN=new.example.com
 # [INFO] Certificate reload completed in 125ms
@@ -126,7 +126,7 @@ Listening on 0.0.0.0:8443
 
 ### 证书重载
 ```
-[DEBUG] [CertReloader] File change detected, reloading...
+[DEBUG] [CertReloader] Certificate files settled, reloading...
 [INFO] [CertReloader] Reloading certificate...
 [INFO] [CertReloader] Certificate changed: CN=example.com (old) -> CN=example.com (new)
 [INFO] [CertReloader] New certificate: CN=example.com, expires in 90 days
@@ -141,7 +141,7 @@ Listening on 0.0.0.0:8443
 
 ### 重载失败
 ```
-[DEBUG] [CertReloader] File change detected, reloading...
+[DEBUG] [CertReloader] Certificate files settled, reloading...
 [ERROR] [CertReloader] Failed to reload certificate: invalid PEM format
 [WARN] [CertReloader] Keeping current certificate active
 ```
@@ -307,16 +307,16 @@ ls -l cert.pem key.pem
 **原因**:
 - 没有启用 `--watch-cert` 参数
 - 文件系统不支持 inotify（某些网络文件系统）
-- 文件被移动而不是覆盖
+- 续期工具更新的路径与服务端读取的路径不同
 
 **解决方法**:
 ```bash
 # 1. 确保使用了 --watch-cert
 anytls-server -p password --cert cert.pem --key key.pem --watch-cert
 
-# 2. 使用覆盖而不是移动
-cp new-cert.pem cert.pem  # ✓ 正确
-mv new-cert.pem cert.pem  # ✗ 可能不触发监控
+# 2. 检查配置路径是否指向更新后的文件，以及服务账号是否可读
+sudo -u anytls openssl x509 -in cert.pem -noout -serial -enddate
+sudo -u anytls test -r key.pem
 
 # 3. 查看详细日志
 RUST_LOG=debug anytls-server --watch-cert ...

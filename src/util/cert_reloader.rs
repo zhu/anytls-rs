@@ -186,67 +186,99 @@ impl CertReloader {
             self.config.cert_path, self.config.key_path
         );
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (cert_entry_directory, cert_entry_path) = watch_location(&self.config.cert_path)?;
+        let (key_entry_directory, key_entry_path) = watch_location(&self.config.key_path)?;
+        let entry_directories = unique_paths([cert_entry_directory, key_entry_directory]);
+        let entry_paths = vec![cert_entry_path, key_entry_path];
+        let target_locations = [
+            watch_target(&entry_paths[0])?,
+            watch_target(&entry_paths[1])?,
+        ];
+        let target_directories = unique_paths(
+            target_locations
+                .iter()
+                .map(|(directory, _)| directory.clone()),
+        );
+        let target_paths = target_locations
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>();
+        let watched_paths = Arc::new(RwLock::new(paths_to_watch(&entry_paths, &target_paths)));
+        let mut watched_directories = entry_directories.clone();
+        for directory in &target_directories {
+            if !watched_directories.contains(directory) {
+                watched_directories.push(directory.clone());
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel(1);
         let debounce_duration = Duration::from_millis(self.config.debounce_ms);
+        let event_paths = Arc::clone(&watched_paths);
 
         // Create watcher
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 if let Ok(event) = res
-                    && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
+                    && matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                    )
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| event_paths.read().unwrap().contains(path))
                 {
-                    let _ = tx.send(event);
+                    let _ = tx.try_send(());
                 }
             },
             Config::default(),
         )
         .map_err(|e| AnyTlsError::Tls(format!("Failed to create file watcher: {}", e)))?;
 
-        // Watch certificate file
-        watcher
-            .watch(&self.config.cert_path, RecursiveMode::NonRecursive)
-            .map_err(|e| {
-                AnyTlsError::Tls(format!(
-                    "Failed to watch certificate file {:?}: {}",
-                    self.config.cert_path, e
-                ))
-            })?;
-
-        // Watch key file
-        watcher
-            .watch(&self.config.key_path, RecursiveMode::NonRecursive)
-            .map_err(|e| {
-                AnyTlsError::Tls(format!(
-                    "Failed to watch key file {:?}: {}",
-                    self.config.key_path, e
-                ))
-            })?;
+        // Watch configured entry directories for atomic replacement, and target directories
+        // for in-place writes or atomic replacement of a file reached through a symlink.
+        for directory in &watched_directories {
+            watcher
+                .watch(directory, RecursiveMode::NonRecursive)
+                .map_err(|e| {
+                    AnyTlsError::Tls(format!(
+                        "Failed to watch certificate directory {:?}: {}",
+                        directory, e
+                    ))
+                })?;
+        }
 
         // Spawn watcher task
         let reloader = Arc::clone(&self);
         tokio::spawn(async move {
-            let _watcher = watcher; // Keep watcher alive
+            let mut watcher = watcher; // Keep watcher alive and refresh target directories.
+            let mut target_directories = target_directories;
 
-            let mut last_reload = Instant::now();
-
-            while let Some(_event) = rx.recv().await {
-                // Debounce: only reload if enough time has passed
-                let now = Instant::now();
-                if now.duration_since(last_reload) < debounce_duration {
-                    debug!("[CertReloader] Debouncing file change event");
-                    continue;
+            loop {
+                if rx.recv().await.is_none() {
+                    break;
                 }
 
-                debug!("[CertReloader] File change detected, reloading...");
-
-                // Small delay to ensure file write is complete
-                tokio::time::sleep(Duration::from_millis(100)).await;
-
-                match reloader.reload() {
-                    Ok(()) => {
-                        info!("[CertReloader] Certificate reloaded successfully");
-                        last_reload = now;
+                loop {
+                    match tokio::time::timeout(debounce_duration, rx.recv()).await {
+                        Ok(Some(())) => {}
+                        Ok(None) => return,
+                        Err(_) => break,
                     }
+                }
+
+                debug!("[CertReloader] Certificate files settled, reloading...");
+                if let Err(error) = refresh_target_watches(
+                    &mut watcher,
+                    &entry_directories,
+                    &entry_paths,
+                    &mut target_directories,
+                    &watched_paths,
+                ) {
+                    warn!("[CertReloader] Failed to refresh certificate target watches: {error}");
+                }
+                match reloader.reload() {
+                    Ok(()) => info!("[CertReloader] Certificate reloaded successfully"),
                     Err(e) => {
                         error!("[CertReloader] Failed to reload certificate: {}", e);
                         warn!("[CertReloader] Keeping current certificate active");
@@ -304,6 +336,113 @@ impl CertReloader {
             println!("No certificate information available");
         }
     }
+}
+
+fn watch_target(path: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
+    let target_path = path.canonicalize().map_err(|error| {
+        AnyTlsError::Tls(format!(
+            "Failed to resolve certificate target for {:?}: {error}",
+            path
+        ))
+    })?;
+    let directory = target_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/"))
+        .to_path_buf();
+    Ok((directory, target_path))
+}
+
+fn unique_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
+fn paths_to_watch(entry_paths: &[PathBuf], target_paths: &[PathBuf]) -> Vec<PathBuf> {
+    unique_paths(entry_paths.iter().chain(target_paths).cloned())
+}
+
+fn refresh_target_watches(
+    watcher: &mut RecommendedWatcher,
+    entry_directories: &[PathBuf],
+    entry_paths: &[PathBuf],
+    target_directories: &mut Vec<PathBuf>,
+    watched_paths: &RwLock<Vec<PathBuf>>,
+) -> Result<()> {
+    let target_locations = entry_paths
+        .iter()
+        .map(|path| watch_target(path))
+        .collect::<Result<Vec<_>>>()?;
+    let next_target_directories = unique_paths(
+        target_locations
+            .iter()
+            .map(|(directory, _)| directory.clone()),
+    );
+    let next_target_paths = target_locations
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+
+    let added_directories = next_target_directories
+        .iter()
+        .filter(|directory| {
+            !entry_directories.contains(directory) && !target_directories.contains(directory)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut registered_directories: Vec<PathBuf> = Vec::new();
+    for directory in &added_directories {
+        if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
+            for registered in &registered_directories {
+                let _ = watcher.unwatch(registered);
+            }
+            return Err(AnyTlsError::Tls(format!(
+                "Failed to watch certificate target directory {:?}: {}",
+                directory, error
+            )));
+        }
+        registered_directories.push(directory.clone());
+    }
+
+    for directory in target_directories.iter() {
+        if !entry_directories.contains(directory) && !next_target_directories.contains(directory) {
+            let _ = watcher.unwatch(directory);
+        }
+    }
+
+    *watched_paths.write().unwrap() = paths_to_watch(entry_paths, &next_target_paths);
+    *target_directories = next_target_directories;
+    Ok(())
+}
+
+fn watch_location(path: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
+    let absolute_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                AnyTlsError::Tls(format!("Failed to resolve certificate path: {error}"))
+            })?
+            .join(path)
+    };
+    let file_name = absolute_path.file_name().ok_or_else(|| {
+        AnyTlsError::Tls(format!("Certificate path has no file name: {:?}", path))
+    })?;
+    let directory = absolute_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/"))
+        .canonicalize()
+        .map_err(|error| {
+            AnyTlsError::Tls(format!(
+                "Failed to resolve certificate directory for {:?}: {error}",
+                path
+            ))
+        })?;
+    Ok((directory.clone(), directory.join(file_name)))
 }
 
 fn validate_renewal_status(status: &CertStatus) -> Result<()> {
