@@ -203,6 +203,26 @@ journalctl -u anytls-server.service -f
 
 `systemctl stop` 或 `restart` 会发送 SIGTERM，服务端先释放监听端口，再给已接纳的流最多 30 秒。示例设置 `TimeoutStopSec=40s`，为进程退出留出余量；调整排空时间时一并调整此值。单实例 restart 会在旧进程退出后才启动新进程，等待期间新连接需要重试。配置了 `--watch-cert` 的常规续期无需重启进程。
 
+### 从 GitHub Release 更新（设计 U2）
+
+将 [update-server.py](../scripts/update-server.py) 复制到已安装的 `anytls-server` 旁边并赋予执行权限。建议使用专用目录（如下例的 `/opt/anytls`），因为发布包还包含客户端、README、LICENSE 和文档。systemd 的 `ExecStart` 或现有 `start.sh` 应启动这个目录里的服务端。参数、证书和密码保留在各自的部署路径。
+
+```bash
+sudo install -m 0755 scripts/update-server.py /opt/anytls/update-server.py
+/opt/anytls/update-server.py --check
+sudo /opt/anytls/update-server.py
+```
+
+也可以从仓库直接执行 `sudo scripts/update-server.py --install-dir /opt/anytls --service anytls-server.service`。脚本每次运行检查一次；服务端选项需在升级前与新版本兼容。
+
+脚本读取安装目录中 `anytls-server --version`，检查 `zhu/anytls-rs` 的 GitHub latest release。支持正式标签 `vX.Y.Z` 和 `custom-vX.Y.Z.N`；先比较上游版本，再按数字比较 fork 修订号，普通版本视作修订 0。本机版本相同或更高时直接退出；无法辨认版本或目录中尚未安装服务端时会报错。
+
+脚本在目标目录加锁后检查版本，把压缩包下载到临时目录，验证随包 SHA256，再运行暂存的服务端核对版本。支持 x86_64 GNU/musl、aarch64 GNU。若主机缺少新版依赖的 glibc，检查会在替换前失败。只安装发布的二进制、LICENSE、README 和随附文档。安装目录应由管理员管理。
+
+脚本通过 Linux procfs 核对运行中的服务端，支持直接启动和启动脚本下的子进程。已停止的 unit 若直接执行目标二进制，也可以更新并启动。已停止且使用动态包装脚本的 unit 需先按原配置启动，才能确认更新目标。
+
+文件逐个原子替换后，脚本重启服务，并在短观察期内核对 systemd 状态和实际服务端进程。该检查覆盖进程存活，部署方可另行验证代理请求。安装或重启失败时恢复旧文件和权限、移除本次新增项，并恢复服务原来的运行或停止状态。恢复失败或上次更新被强制中断时，脚本会报告保留的备份目录，供管理员恢复后再运行。
+
 ### 4. Let's Encrypt 集成
 
 ```bash

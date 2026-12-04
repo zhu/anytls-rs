@@ -61,6 +61,10 @@ jobs:
       
       - name: Run tests
         run: cargo test --locked --verbose --all-features
+
+      - name: Test the Linux release updater
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: python3 -B -m unittest discover -s tests -p 'test_update_server.py'
       
       - name: Build binaries
         run: cargo build --locked --release --verbose --bin anytls-client --bin anytls-server
