@@ -34,6 +34,7 @@ struct HeartbeatState {
 
 /// Session manages multiple streams over a single TLS connection
 type StreamDataReceiver = mpsc::Receiver<(u32, Bytes)>;
+const CONTROL_FRAME_QUEUE_CAPACITY: usize = 32;
 
 pub struct Session {
     id: u64,
@@ -48,6 +49,8 @@ pub struct Session {
     // Channel for receiving data from streams
     stream_data_tx: mpsc::Sender<(u32, Bytes)>,
     stream_data_rx: Arc<tokio::sync::Mutex<Option<StreamDataReceiver>>>,
+    control_frame_tx: mpsc::Sender<Frame>,
+    control_frame_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Frame>>>>,
 
     // Channel for sending data to streams (stream_id -> sender)
     stream_receive_tx: Arc<RwLock<HashMap<u32, mpsc::Sender<Bytes>>>>,
@@ -57,6 +60,7 @@ pub struct Session {
     received_settings: std::sync::atomic::AtomicBool,
     settings_lock: tokio::sync::Mutex<()>,
     last_peer_stream_id: std::sync::atomic::AtomicU32,
+    shutdown: watch::Receiver<bool>,
 
     // Padding factory (wrapped in Arc for potential updates)
     padding: Arc<RwLock<Arc<PaddingFactory>>>,
@@ -139,6 +143,7 @@ impl Session {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stream_data_tx, stream_data_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let (control_frame_tx, control_frame_rx) = mpsc::channel(CONTROL_FRAME_QUEUE_CAPACITY);
         let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let heartbeat_state = heartbeat.map(|cfg| {
             Arc::new(HeartbeatState {
@@ -156,11 +161,14 @@ impl Session {
             stream_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
             stream_data_tx,
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
+            control_frame_tx,
+            control_frame_rx: Arc::new(tokio::sync::Mutex::new(Some(control_frame_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             received_settings: std::sync::atomic::AtomicBool::new(false),
             settings_lock: tokio::sync::Mutex::new(()),
             last_peer_stream_id: std::sync::atomic::AtomicU32::new(0),
+            shutdown: watch::channel(false).1,
             padding: Arc::new(RwLock::new(padding)),
             is_client: true,
             send_padding: true,
@@ -184,6 +192,7 @@ impl Session {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stream_data_tx, stream_data_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let (control_frame_tx, control_frame_rx) = mpsc::channel(CONTROL_FRAME_QUEUE_CAPACITY);
         let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         Self {
@@ -194,11 +203,14 @@ impl Session {
             stream_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
             stream_data_tx,
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
+            control_frame_tx,
+            control_frame_rx: Arc::new(tokio::sync::Mutex::new(Some(control_frame_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             received_settings: std::sync::atomic::AtomicBool::new(false),
             settings_lock: tokio::sync::Mutex::new(()),
             last_peer_stream_id: std::sync::atomic::AtomicU32::new(0),
+            shutdown: watch::channel(false).1,
             padding: Arc::new(RwLock::new(padding)),
             is_client: false,
             send_padding: false,
@@ -218,6 +230,29 @@ impl Session {
     /// Session identifier (unique per runtime)
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn set_shutdown_receiver(&mut self, shutdown: watch::Receiver<bool>) {
+        self.shutdown = shutdown;
+    }
+
+    fn reject_stream_during_shutdown(&self, stream_id: u32) {
+        let frame = if self.peer_version.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+            Frame::with_data(
+                Command::SynAck,
+                stream_id,
+                Bytes::from_static(b"server is shutting down"),
+            )
+        } else {
+            Frame::control(Command::Fin, stream_id)
+        };
+        if self.control_frame_tx.try_send(frame).is_err() {
+            tracing::debug!(
+                session_id = self.id,
+                stream_id,
+                "Could not queue a stream rejection while the server is draining"
+            );
+        }
     }
 
     /// Set callback for new streams (server side only)
@@ -517,12 +552,14 @@ impl Session {
                             Some(tx.clone())
                         }
                         None => {
-                            tracing::warn!(
-                                session_id = session_id,
-                                "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
-                                frame.stream_id,
-                                receive_map.keys().collect::<Vec<_>>()
-                            );
+                            if !*self.shutdown.borrow() {
+                                tracing::warn!(
+                                    session_id = session_id,
+                                    "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
+                                    frame.stream_id,
+                                    receive_map.keys().collect::<Vec<_>>()
+                                );
+                            }
                             None
                         }
                     }
@@ -599,6 +636,10 @@ impl Session {
                     }
                     self.last_peer_stream_id
                         .store(stream_id, std::sync::atomic::Ordering::Relaxed);
+                    if *self.shutdown.borrow() {
+                        self.reject_stream_during_shutdown(stream_id);
+                        return Ok(());
+                    }
                     tracing::debug!(
                         session_id = session_id,
                         "[Session] Received SYN for stream {} (server side)",
@@ -1414,6 +1455,21 @@ impl Session {
             );
             return Ok(());
         };
+        let control_receiver = {
+            let mut guard = self.control_frame_rx.lock().await;
+            guard.take()
+        };
+        let Some(mut control_receiver) = control_receiver else {
+            tracing::debug!(
+                session_id,
+                "[Session] process_stream_data: Control frame receiver already taken"
+            );
+            return Ok(());
+        };
+        enum Outgoing {
+            Control(Option<Frame>),
+            Stream(Option<(u32, Bytes)>),
+        }
         // Process data from streams and send as frames
         loop {
             iteration += 1;
@@ -1432,11 +1488,25 @@ impl Session {
                     );
                     break;
                 }
-                result = receiver.recv() => result,
+                // Keep peer closure prompt while letting data and rejection
+                // frames compete fairly below.
+                outgoing = async {
+                    tokio::select! {
+                        control = control_receiver.recv() => Outgoing::Control(control),
+                        data = receiver.recv() => Outgoing::Stream(data),
+                    }
+                } => outgoing,
             };
 
             match result {
-                Some((stream_id, data)) if data.is_empty() => {
+                Outgoing::Control(Some(frame)) => {
+                    // Rejection is best effort; the shared drain deadline
+                    // bounds this write without closing unrelated streams
+                    // after the ordinary five-second control-frame timeout.
+                    self.write_frame(frame).await?;
+                }
+                Outgoing::Control(None) => break,
+                Outgoing::Stream(Some((stream_id, data))) if data.is_empty() => {
                     tracing::debug!(
                         session_id = session_id,
                         "[Session] process_stream_data: closing stream {} (FIN)",
@@ -1453,7 +1523,7 @@ impl Session {
                             .await?;
                     }
                 }
-                Some((stream_id, data)) => {
+                Outgoing::Stream(Some((stream_id, data))) => {
                     if self.is_closed() {
                         tracing::debug!(
                             session_id = session_id,
@@ -1499,7 +1569,7 @@ impl Session {
                         }
                     }
                 }
-                None => {
+                Outgoing::Stream(None) => {
                     tracing::debug!(
                         session_id = session_id,
                         "[Session] process_stream_data: Channel closed, exiting after {} iterations",

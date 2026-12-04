@@ -17,8 +17,15 @@ use tracing::{error, info, warn};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_NAME: &str = "anytls-server";
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // A cancelled system DNS lookup may still be running in the blocking pool.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
     // Parse command line arguments first to get log level
     let mut args = std::env::args().skip(1);
     let mut listen_addr = "0.0.0.0:8443".to_string();
@@ -37,6 +44,7 @@ async fn main() -> Result<()> {
     let mut dns_servers: Vec<String> = Vec::new();
     let mut max_connections = 1024;
     let mut handshake_timeout_secs = 15;
+    let mut drain_timeout_secs: u64 = 30;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -117,6 +125,13 @@ async fn main() -> Result<()> {
                     .context("Expected seconds after --handshake-timeout")?;
                 handshake_timeout_secs = parse_u64(&value, "--handshake-timeout")?;
             }
+            "--drain-timeout" => {
+                drain_timeout_secs = args
+                    .next()
+                    .context("Expected seconds after --drain-timeout")?
+                    .parse()
+                    .context("--drain-timeout expects a non-negative integer")?;
+            }
             "--dns" => {
                 let value = args.next().context("Expected DNS server after --dns")?;
                 dns_servers.extend(parse_dns_entries(&value));
@@ -149,6 +164,9 @@ async fn main() -> Result<()> {
                     "      --handshake-timeout SECS  Combined TLS/auth deadline (default: 15)"
                 );
                 println!(
+                    "      --drain-timeout SECS    Shutdown grace period (default: 30, 0 exits immediately)"
+                );
+                println!(
                     "  -L, --log-level LEVEL     Log level: error|warn|info|debug|trace (default: info)"
                 );
                 println!();
@@ -168,6 +186,9 @@ async fn main() -> Result<()> {
                     println!();
                     println!("Signal Handling:");
                     println!("      SIGHUP                Manually reload TLS certificates");
+                    println!(
+                        "      SIGTERM, SIGINT       Stop accepting and drain existing streams"
+                    );
                 }
                 println!();
                 println!("Other:");
@@ -251,8 +272,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    info!("Listening on {}", listen_addr);
-
     let mut server_settings_map = StringMap::new();
     if let Some(interval) = idle_session_check_interval {
         server_settings_map.insert("idle_session_check_interval", interval.to_string());
@@ -329,9 +348,36 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Start listening
+    #[cfg(unix)]
+    let shutdown = {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        async move {
+            tokio::select! {
+                _ = terminate.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        }
+    };
+    #[cfg(windows)]
+    let shutdown = {
+        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        async move {
+            interrupt.recv().await;
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let shutdown = std::future::pending();
+    tokio::pin!(shutdown);
+    let listener = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        result = tokio::net::TcpListener::bind(&listen_addr) => {
+            result.with_context(|| format!("Failed to listen on {listen_addr}"))?
+        }
+    };
     server
-        .listen(&listen_addr)
+        .serve_until(listener, shutdown, Duration::from_secs(drain_timeout_secs))
         .await
         .context("Failed to start server")?;
 

@@ -6,10 +6,11 @@ use crate::session::Session;
 use crate::util::{
     AnyTlsError, Result, StringMap, authenticate_client, configure_tcp_stream, hash_password,
 };
+use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Instrument, field, info_span};
@@ -29,6 +30,7 @@ struct ConnectionContext {
     on_new_stream: Option<StreamCallback>,
     server_settings: Option<StringMap>,
     handshake_timeout: Duration,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Server manages AnyTLS server connections
@@ -120,12 +122,28 @@ impl Server {
 
     /// Serve an existing listener. Dropping this future cancels its connections.
     pub async fn serve(&self, listener: TcpListener) -> Result<()> {
+        self.serve_until(listener, std::future::pending(), Duration::ZERO)
+            .await
+    }
+
+    /// Stop accepting when the shutdown future completes, then drain active
+    /// connections until they close or the shared deadline expires.
+    pub async fn serve_until(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()>,
+        drain_timeout: Duration,
+    ) -> Result<()> {
         tracing::info!("[Server] Listening on {}", listener.local_addr()?);
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::pin!(shutdown);
         let mut accept_backoff = ACCEPT_BACKOFF_MIN;
         loop {
             tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
                 result = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = result {
                         tracing::error!("[Server] Connection task failed: {}", error);
@@ -138,7 +156,11 @@ impl Server {
                             // A reset queued connection or temporary descriptor pressure
                             // must not terminate the listener and all healthy sessions.
                             tracing::warn!("[Server] Accept failed: {}", error);
-                            tokio::time::sleep(accept_backoff).await;
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown => break,
+                                _ = tokio::time::sleep(accept_backoff) => {}
+                            }
                             accept_backoff = next_accept_backoff(accept_backoff);
                             continue;
                         }
@@ -161,6 +183,7 @@ impl Server {
                         on_new_stream: self.on_new_stream.clone(),
                         server_settings: self.server_settings.clone(),
                         handshake_timeout: self.handshake_timeout,
+                        shutdown: shutdown_rx.clone(),
                     };
                     let span = info_span!(
                         "anytls.connection",
@@ -179,6 +202,32 @@ impl Server {
                 }
             }
         }
+
+        shutdown_tx.send_replace(true);
+        drop(listener);
+        tracing::info!(
+            drain_timeout = ?drain_timeout,
+            "Server stopped accepting connections; draining active sessions"
+        );
+
+        let drain = async {
+            while let Some(result) = connections.join_next().await {
+                if let Err(error) = result {
+                    tracing::error!("[Server] Connection task failed during drain: {}", error);
+                }
+            }
+        };
+        let deadline_expired = tokio::time::timeout(drain_timeout, drain).await.is_err();
+
+        if deadline_expired {
+            tracing::warn!(
+                remaining_connections = connections.len(),
+                "Server drain deadline expired; terminating remaining sessions"
+            );
+            connections.abort_all();
+        }
+        while connections.join_next().await.is_some() {}
+        Ok(())
     }
 }
 
@@ -203,6 +252,7 @@ async fn handle_connection(
         on_new_stream,
         server_settings,
         handshake_timeout,
+        mut shutdown,
     } = context;
     let peer_addr = tcp_stream
         .peer_addr()
@@ -217,7 +267,7 @@ async fn handle_connection(
         cipher_suite = field::Empty
     );
     tracing::info!("[Server] New connection from {}", peer_addr);
-    let (reader, writer) = tokio::time::timeout(
+    let handshake = tokio::time::timeout(
         handshake_timeout,
         async {
             let tls_stream = tls_config
@@ -236,14 +286,18 @@ async fn handle_connection(
             Ok::<_, AnyTlsError>((reader, writer))
         }
         .instrument(handshake_span.clone()),
-    )
-    .await
-    .map_err(|_| {
-        AnyTlsError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "TLS/authentication deadline exceeded",
-        ))
-    })??;
+    );
+    let (reader, writer) = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown) => return Err(AnyTlsError::SessionClosed),
+        result = handshake => result
+            .map_err(|_| {
+                AnyTlsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS/authentication deadline exceeded",
+                ))
+            })??,
+    };
     drop(handshake_permit);
 
     // Create callback channel for new streams
@@ -252,6 +306,7 @@ async fn handle_connection(
 
     // Create server session
     let mut session = Session::new_server(reader, writer, padding);
+    session.set_shutdown_receiver(shutdown);
     session.set_server_settings(server_settings.clone());
 
     // Set callback channel in session
@@ -270,6 +325,14 @@ async fn handle_connection(
     );
 
     run_session(session, stream_callback_rx, on_new_stream).await
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Own every task for this connection so a closed peer cannot retain its session.
@@ -347,12 +410,16 @@ async fn run_stream_handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{Command, Frame, FrameCodec};
     use crate::util::{create_server_config, generate_key_pair};
+    use bytes::{Bytes, BytesMut};
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, sink};
     use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
+    use tokio_util::codec::{Decoder, Encoder};
 
     const TEST_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -372,14 +439,55 @@ mod tests {
     fn test_context(
         tls_config: Arc<TlsAcceptor>,
         handshake_timeout: Duration,
-    ) -> ConnectionContext {
-        ConnectionContext {
-            tls_config,
-            password_hash: hash_password("test-password"),
-            padding: PaddingFactory::default(),
-            on_new_stream: None,
-            server_settings: None,
-            handshake_timeout,
+    ) -> (ConnectionContext, watch::Sender<bool>) {
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        (
+            ConnectionContext {
+                tls_config,
+                password_hash: hash_password("test-password"),
+                padding: PaddingFactory::default(),
+                on_new_stream: None,
+                server_settings: None,
+                handshake_timeout,
+                shutdown,
+            },
+            shutdown_tx,
+        )
+    }
+
+    fn tls_configs() -> (Arc<TlsAcceptor>, Arc<rustls::ClientConfig>) {
+        let (certificate, key) = generate_key_pair().unwrap();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (
+            Arc::new(TlsAcceptor::from(Arc::new(server_config))),
+            Arc::new(client_config),
+        )
+    }
+
+    async fn send_frame(stream: &mut tokio_rustls::client::TlsStream<TcpStream>, frame: Frame) {
+        let mut bytes = BytesMut::new();
+        FrameCodec.encode(frame, &mut bytes).unwrap();
+        stream.write_all(&bytes).await.unwrap();
+    }
+
+    async fn read_frame(
+        stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+        bytes: &mut BytesMut,
+    ) -> Frame {
+        let mut codec = FrameCodec;
+        loop {
+            if let Some(frame) = codec.decode(bytes).unwrap() {
+                return frame;
+            }
+            assert_ne!(stream.read_buf(bytes).await.unwrap(), 0);
         }
     }
 
@@ -411,13 +519,10 @@ mod tests {
             .unwrap();
         let (tcp, _) = listener.accept().await.unwrap();
         let tls_config = server.tls_config.read().unwrap().clone();
+        let (context, _shutdown_tx) = test_context(tls_config, Duration::from_millis(50));
         let result = timeout(
             TEST_DEADLINE,
-            handle_connection(
-                tcp,
-                test_handshake_permit(),
-                test_context(tls_config, Duration::from_millis(50)),
-            ),
+            handle_connection(tcp, test_handshake_permit(), context),
         )
         .await
         .unwrap();
@@ -450,7 +555,7 @@ mod tests {
             .await
             .unwrap();
         let (accepted, _) = listener.accept().await.unwrap();
-        let context = test_context(
+        let (context, _shutdown_tx) = test_context(
             Arc::new(TlsAcceptor::from(Arc::new(server_config))),
             Duration::from_millis(500),
         );
@@ -544,6 +649,192 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_new_streams_while_existing_streams_drain_to_deadline() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+            tokio::spawn(async move {
+                for payload_len in [b"before drain".len(), b"still draining".len()] {
+                    let mut buffer = vec![0; payload_len];
+                    let result = {
+                        let mut reader = stream.reader().lock().await;
+                        reader.read_exact(&mut buffer).await
+                    };
+                    if result.is_err() || stream.send_data(Bytes::from(buffer)).await.is_err() {
+                        return;
+                    }
+                }
+                stream.close();
+            });
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let serving = tokio::spawn(async move {
+            server
+                .serve_until(
+                    listener,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    Duration::from_millis(350),
+                )
+                .await
+        });
+
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let connector = TlsConnector::from(client_config);
+        let mut client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        client
+            .write_all(&hash_password("test-password"))
+            .await
+            .unwrap();
+        client.write_all(&0u16.to_be_bytes()).await.unwrap();
+        send_frame(
+            &mut client,
+            Frame::with_data(Command::Settings, 0, Bytes::from_static(b"v=2")),
+        )
+        .await;
+        send_frame(&mut client, Frame::control(Command::Syn, 1)).await;
+        assert_eq!(
+            timeout(TEST_DEADLINE, accepted_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+
+        send_frame(
+            &mut client,
+            Frame::data(1, Bytes::from_static(b"before drain")),
+        )
+        .await;
+        let mut buffered = BytesMut::new();
+        loop {
+            let frame = timeout(TEST_DEADLINE, read_frame(&mut client, &mut buffered))
+                .await
+                .unwrap();
+            if frame.cmd == Command::Push && frame.stream_id == 1 {
+                assert_eq!(frame.data, Bytes::from_static(b"before drain"));
+                break;
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        shutdown_tx.send(()).unwrap();
+        timeout(TEST_DEADLINE, async {
+            while let Ok(mut probe) = TcpStream::connect(address).await {
+                let _ = timeout(Duration::from_millis(100), probe.read(&mut [0])).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        send_frame(&mut client, Frame::control(Command::Syn, 2)).await;
+        send_frame(&mut client, Frame::data(2, Bytes::from_static(b"rejected"))).await;
+        send_frame(
+            &mut client,
+            Frame::data(1, Bytes::from_static(b"still draining")),
+        )
+        .await;
+        let mut saw_rejection = false;
+        let mut saw_existing_stream_data = false;
+        let mut saw_existing_stream_fin = false;
+        timeout(TEST_DEADLINE, async {
+            while !saw_rejection || !saw_existing_stream_data || !saw_existing_stream_fin {
+                let frame = read_frame(&mut client, &mut buffered).await;
+                if frame.cmd == Command::SynAck && frame.stream_id == 2 {
+                    assert!(!frame.data.is_empty());
+                    saw_rejection = true;
+                } else if frame.cmd == Command::Push && frame.stream_id == 1 {
+                    assert_eq!(frame.data, Bytes::from_static(b"still draining"));
+                    saw_existing_stream_data = true;
+                } else if frame.cmd == Command::Fin && frame.stream_id == 1 {
+                    saw_existing_stream_fin = true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "idle sessions should be bounded by the configured drain deadline"
+        );
+        assert!(
+            match timeout(TEST_DEADLINE, client.read(&mut [0])).await.unwrap() {
+                Ok(0) => true,
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ),
+                Ok(_) => false,
+            },
+            "hard drain cutoff should terminate the remaining TLS connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_an_accepted_stalled_handshake_before_the_drain_deadline() {
+        let server = Arc::new(
+            server()
+                .with_connection_limits(1, Duration::from_secs(1))
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let serving_server = server.clone();
+        let serving = tokio::spawn(async move {
+            serving_server
+                .serve_until(
+                    listener,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    Duration::from_secs(1),
+                )
+                .await
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        wait_for_permits(&server, 0).await;
+        client.write_all(&[0x16]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        shutdown_tx.send(()).unwrap();
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "accepted handshake should be canceled without consuming the drain grace"
+        );
+        assert!(
+            matches!(
+                timeout(TEST_DEADLINE, client.read(&mut [0])).await.unwrap(),
+                Ok(0) | Err(_)
+            ),
+            "the stalled handshake must be terminated"
         );
     }
 }
