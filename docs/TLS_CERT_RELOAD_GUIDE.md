@@ -173,70 +173,35 @@ anytls-server -p password --cert cert.pem --key key.pem --watch-cert
 
 ## 最佳实践
 
-### 1. 生产环境配置
+### 1. 启动方式
+
+直接用 [systemd unit](../examples/systemd/anytls-server.service) 启动服务时，把现有脚本的普通参数移到 [server.env](../examples/systemd/server.env)。示例监听 8443，读取部署方的证书，日志级别为 warn。按实际配置调整地址、端口、证书路径和 DNS 等参数。unit 将 `$ANYTLS_ARGS` 展开为多个参数，含空格的单个值须用引号，例如 `--cert "/etc/anytls/site A/cert.pem"`。此文件由 systemd 读取，不执行 shell 命令。密码单独存放。此示例要求服务端的 `--help` 列出 `--password-file` 和 `--drain-timeout`。
+
+如果启动前需要计算参数或准备运行环境，仍可保留 `start.sh`。在 unit 中配置同样的 `LoadCredential=` 和 `TimeoutStopSec=`，脚本最后用 `exec` 启动前台服务，密码通过 `--password-file "$CREDENTIALS_DIRECTORY/password"` 传入。这样 systemd 的主进程就是服务端，SIGHUP 可以直接送达。日志交给 journal；管道或后台启动会改变主进程和退出状态的含义。
+
+### 2. 凭据与文件权限
+
+示例假设系统已有服务账号和组 `anytls`。密码来源文件 `/etc/anytls/password` 由 root 管理，权限设为 0600；systemd 在服务启动时提供一份该服务可读的凭据副本。文件按 UTF-8 读取，末尾一个 LF 或 CRLF 会被移除，密码两端的空格会保留。更新来源文件后重启服务以加载新密码，同时更新客户端。证书目录和私钥必须对服务账号可遍历、可读，例如私钥使用 `root:anytls` 和 0640。
+
+升级启用 `--watch-cert` 的 Linux 服务时，检查服务账号对证书和私钥所在的目录同时拥有读取和遍历权限。使用符号链接时也需检查目标文件所在的目录。仅可遍历目录的旧配置可能仍能加载证书，但无法建立目录监控。续期工具应先准备好可读的新证书和私钥，再切换符号链接。
+
+`LoadCredential=` 需要 systemd 247 或更新版本。旧版本可以删除 `LoadCredential=`，将密码路径改为 `--password-file /etc/anytls/password`，再以 `root:anytls`、0640 提供只读访问。若使用低于 1024 的监听端口且主机限制低端口绑定，给 unit 的 `[Service]` 增加 `AmbientCapabilities=CAP_NET_BIND_SERVICE`。参见 [systemd 凭据文档](https://systemd.io/CREDENTIALS/)。
+
+### 3. 安装与停止
 
 ```bash
-#!/bin/bash
-# production-server.sh
-
-anytls-server \
-  -p "${SERVER_PASSWORD}" \
-  -l "0.0.0.0:443" \
-  --cert "/etc/anytls/certs/server.pem" \
-  --key "/etc/anytls/certs/server-key.pem" \
-  --watch-cert \
-  --expiry-warning-days 30 \
-  --log-level info \
-  2>&1 | tee -a /var/log/anytls/server.log
-```
-
-### 2. 证书文件权限
-
-```bash
-# 设置正确的文件权限
-chmod 600 /etc/anytls/certs/server-key.pem
-chmod 644 /etc/anytls/certs/server.pem
-
-# 确保 anytls 进程有读取权限
-chown anytls:anytls /etc/anytls/certs/*.pem
-```
-
-### 3. Systemd 服务
-
-```ini
-# /etc/systemd/system/anytls-server.service
-[Unit]
-Description=AnyTLS Server
-After=network.target
-
-[Service]
-Type=simple
-User=anytls
-Group=anytls
-ExecStart=/usr/local/bin/anytls-server \
-  -p password \
-  --cert /etc/anytls/certs/server.pem \
-  --key /etc/anytls/certs/server-key.pem \
-  --watch-cert \
-  --expiry-warning-days 30
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启动服务：
-```bash
+sudo install -d -m 0755 /etc/anytls
+sudo install -m 0644 examples/systemd/server.env /etc/anytls/server.env
+sudo install -m 0644 examples/systemd/anytls-server.service /etc/systemd/system/anytls-server.service
+sudo systemd-analyze verify /etc/systemd/system/anytls-server.service
 sudo systemctl daemon-reload
-sudo systemctl enable anytls-server
-sudo systemctl start anytls-server
-
-# 查看日志
-journalctl -u anytls-server -f
+sudo systemctl enable --now anytls-server.service
+journalctl -u anytls-server.service -f
 ```
+
+迁移正在运行的同名服务时，先安装支持新参数的二进制并核对凭据、路径和权限，再执行 `daemon-reload` 和 `systemctl restart anytls-server`。这次切换中旧进程按旧版行为停止。修改 `server.env` 后只需 `systemctl restart anytls-server`。修改 unit 后执行 `daemon-reload` 再重启。只更新证书可使用文件监控或 `systemctl reload anytls-server`。手动 reload 命令发出 SIGHUP，新的 TLS 握手可以验证最终生效的证书。
+
+`systemctl stop` 或 `restart` 会发送 SIGTERM，服务端先释放监听端口，再给已接纳的流最多 30 秒。示例设置 `TimeoutStopSec=40s`，为进程退出留出余量；调整排空时间时一并调整此值。单实例 restart 会在旧进程退出后才启动新进程，等待期间新连接需要重试。配置了 `--watch-cert` 的常规续期无需重启进程。
 
 ### 4. Let's Encrypt 集成
 

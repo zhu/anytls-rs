@@ -1,0 +1,18 @@
+[Unit]
+Description=AnyTLS Server
+After=network.target
+
+[Service]
+Type=exec
+User=anytls
+Group=anytls
+EnvironmentFile=/etc/anytls/server.env
+LoadCredential=password:/etc/anytls/password
+ExecStart=/usr/local/bin/anytls-server --password-file ${CREDENTIALS_DIRECTORY}/password $ANYTLS_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=40s
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

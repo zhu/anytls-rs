@@ -137,7 +137,8 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | Option | Description |
 | --- | --- |
 | `-l, --listen <ADDR>` | Listen address (default `0.0.0.0:8443`) |
-| `-p, --password <PASSWORD>` | Shared password (required) |
+| `-p, --password <PASSWORD>` / `--password-file <FILE>` | Supply a nonempty shared password from one source |
+| `--drain-timeout <SECS>` | Grace period for existing streams on shutdown (default 30 seconds, 0 exits immediately) |
 | `--cert <FILE>` / `--key <FILE>` | PEM certificate/private key (optional, auto-generate if not specified) |
 | `--watch-cert` | Enable certificate file watching for automatic hot-reload |
 | `--show-cert-info` | Display detailed certificate information at startup |
@@ -150,6 +151,8 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | `-h, --help` | Show help message |
 
 **Signal Handling** (Unix/Linux/macOS):
+
+- `SIGTERM` / `SIGINT` stop admission and drain existing streams. [Example systemd unit](examples/systemd/anytls-server.service)
 - `SIGHUP`: Manually trigger certificate reload (`kill -HUP <pid>` or `killall -HUP anytls-server`)
 
 ### anytls-client
