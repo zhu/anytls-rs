@@ -6,7 +6,7 @@ use anytls_rs::server::Server;
 use anytls_rs::util::{
     CertReloader, CertReloaderConfig, StringMap, create_server_config, set_custom_dns_servers,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
@@ -23,6 +23,7 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut listen_addr = "0.0.0.0:8443".to_string();
     let mut password = None;
+    let mut password_file = None;
     let mut padding_scheme_file = None;
     let mut cert_path = None;
     let mut key_path = None;
@@ -44,6 +45,11 @@ async fn main() -> Result<()> {
             }
             "-p" | "--password" => {
                 password = Some(args.next().context("Expected password after -p")?);
+            }
+            "--password-file" => {
+                password_file = Some(PathBuf::from(
+                    args.next().context("Expected path after --password-file")?,
+                ));
             }
             "--padding-scheme" => {
                 padding_scheme_file = Some(
@@ -124,7 +130,8 @@ async fn main() -> Result<()> {
                 println!();
                 println!("Options:");
                 println!("  -l, --listen ADDRESS      Listen address (default: 0.0.0.0:8443)");
-                println!("  -p, --password PASSWORD    Server password (required)");
+                println!("  -p, --password PASSWORD    Server password");
+                println!("      --password-file FILE   Read server password from a UTF-8 file");
                 println!("      --cert FILE            Path to PEM encoded TLS certificate");
                 println!("      --key  FILE            Path to PEM encoded TLS private key");
                 println!("      --padding-scheme FILE  Path to padding scheme file");
@@ -183,7 +190,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let password = password.context("Password is required (use -p or --password)")?;
+    let password = resolve_password(password, password_file)?;
 
     // Load padding scheme if provided
     let padding = if let Some(file_path) = padding_scheme_file {
@@ -354,4 +361,96 @@ fn parse_dns_entries(value: &str) -> Vec<String> {
         .filter(|entry| !entry.is_empty())
         .map(|entry| entry.to_string())
         .collect()
+}
+
+fn read_password_file(path: &Path) -> Result<String> {
+    let contents = std::fs::read(path)
+        .with_context(|| format!("Failed to read password file: {}", path.display()))?;
+    let mut password = String::from_utf8(contents)
+        .map_err(|_| anyhow::anyhow!("Password file must contain valid UTF-8"))?;
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    validate_password(password)
+}
+
+fn resolve_password(password: Option<String>, password_file: Option<PathBuf>) -> Result<String> {
+    match (password, password_file) {
+        (Some(_), Some(_)) => anyhow::bail!("Specify only one of --password and --password-file"),
+        (Some(password), None) => validate_password(password),
+        (None, Some(path)) => read_password_file(&path),
+        (None, None) => {
+            anyhow::bail!("Password is required (use -p, --password, or --password-file)")
+        }
+    }
+}
+
+fn validate_password(password: String) -> Result<String> {
+    if password.is_empty() {
+        anyhow::bail!("Password must not be empty");
+    }
+    Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn password_file_removes_one_line_ending_and_preserves_spaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("password");
+        fs::write(&path, b"  secret value  \r\n").unwrap();
+
+        assert_eq!(read_password_file(&path).unwrap(), "  secret value  ");
+    }
+
+    #[test]
+    fn password_file_removes_only_one_trailing_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("password");
+        fs::write(&path, b"secret\n\n").unwrap();
+
+        assert_eq!(read_password_file(&path).unwrap(), "secret\n");
+    }
+
+    #[test]
+    fn password_file_rejects_empty_and_invalid_utf8_without_disclosing_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("password");
+        fs::write(&path, b"\r\n").unwrap();
+        assert!(
+            read_password_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+
+        fs::write(&path, b"private\xffsecret").unwrap();
+        let error = read_password_file(&path).unwrap_err().to_string();
+        assert!(error.contains("UTF-8"));
+        assert!(!error.contains("private"));
+    }
+
+    #[test]
+    fn password_sources_are_exclusive_and_empty_passwords_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("password");
+
+        let error = resolve_password(Some("direct".into()), Some(path))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only one"));
+        assert!(resolve_password(Some(String::new()), None).is_err());
+        assert!(
+            resolve_password(None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("required")
+        );
+    }
 }
