@@ -1,6 +1,6 @@
 //! A failed rotation must leave the existing certificate usable by TLS clients.
 
-use anytls_rs::util::{CertReloader, CertReloaderConfig};
+use anytls_rs::util::{CertReloader, CertReloaderConfig, CertificateInfo};
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::sync::Arc;
@@ -50,14 +50,23 @@ fn replace_symlink(link: &std::path::Path, target: &std::path::Path) {
     std::fs::rename(replacement, link).unwrap();
 }
 
-async fn wait_for_reload(reloader: &CertReloader, expected_count: u64) {
+fn certificate_serial_number(certificate_pem: &str) -> String {
+    CertificateInfo::from_pem_bytes(certificate_pem.as_bytes())
+        .unwrap()
+        .serial_number
+}
+
+async fn wait_for_certificate_serial(reloader: &CertReloader, expected_serial: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while reloader.get_reload_count() < expected_count {
+        while reloader
+            .get_cert_info()
+            .is_none_or(|info| info.serial_number != expected_serial)
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("certificate watcher did not reload in time");
+    .expect("certificate watcher did not load the expected certificate in time");
 }
 
 async fn assert_served_certificate(reloader: &CertReloader, expected: CertificateDer<'static>) {
@@ -163,22 +172,36 @@ async fn watcher_reloads_after_atomic_certificate_and_key_replacements_settle() 
     write_certificate(&config, year - 1, year + 5);
     let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
     reloader.clone().start_watching().unwrap();
-    tokio::time::sleep(Duration::from_millis(550)).await;
-    let startup_reload_count = reloader.get_reload_count();
-    let old_acceptor = reloader.get_acceptor();
+
+    // Confirm the watcher is active by rotating to a known certificate. This also
+    // establishes a baseline after any platform-specific startup notifications.
+    let (certificate_pem, private_key_pem, baseline_certificate) =
+        certificate_pair(year - 1, year + 6);
+    let baseline_serial = certificate_serial_number(&certificate_pem);
+    replace_file(&config.cert_path, &certificate_pem);
+    replace_file(&config.key_path, &private_key_pem);
+    wait_for_certificate_serial(&reloader, &baseline_serial).await;
+    assert_served_certificate(&reloader, baseline_certificate.clone()).await;
+    let baseline_reload_count = reloader.get_reload_count();
+    let baseline_acceptor = reloader.get_acceptor();
+
     std::fs::write(directory.path().join("unrelated.txt"), "ignore").unwrap();
     tokio::time::sleep(Duration::from_millis(550)).await;
-    assert_eq!(reloader.get_reload_count(), startup_reload_count);
+    assert_eq!(reloader.get_reload_count(), baseline_reload_count);
+    assert!(Arc::ptr_eq(&baseline_acceptor, &reloader.get_acceptor()));
+    assert_served_certificate(&reloader, baseline_certificate).await;
 
-    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 6);
+    let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 7);
+    let replacement_serial = certificate_serial_number(&certificate_pem);
     replace_file(&config.cert_path, &certificate_pem);
     tokio::time::sleep(Duration::from_millis(300)).await;
     replace_file(&config.key_path, &private_key_pem);
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    assert_eq!(reloader.get_reload_count(), startup_reload_count);
-    assert!(Arc::ptr_eq(&old_acceptor, &reloader.get_acceptor()));
-    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    assert_eq!(reloader.get_reload_count(), baseline_reload_count);
+    assert!(Arc::ptr_eq(&baseline_acceptor, &reloader.get_acceptor()));
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
+    assert!(reloader.get_reload_count() > baseline_reload_count);
     assert_served_certificate(&reloader, replacement).await;
 }
 
@@ -197,24 +220,35 @@ async fn watcher_keeps_old_certificate_after_invalid_rotation_and_accepts_next_r
             .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .year(),
     );
-    let original = write_certificate(&config, year - 1, year + 5);
+    write_certificate(&config, year - 1, year + 5);
     let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
     reloader.clone().start_watching().unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let startup_reload_count = reloader.get_reload_count();
-    let old_acceptor = reloader.get_acceptor();
+
+    // Establish a known active certificate through the watcher instead of relying
+    // on a fixed startup delay to drain platform-specific notifications.
+    let (certificate_pem, private_key_pem, baseline_certificate) =
+        certificate_pair(year - 1, year + 6);
+    let baseline_serial = certificate_serial_number(&certificate_pem);
+    replace_file(&config.cert_path, &certificate_pem);
+    replace_file(&config.key_path, &private_key_pem);
+    wait_for_certificate_serial(&reloader, &baseline_serial).await;
+    assert_served_certificate(&reloader, baseline_certificate.clone()).await;
+    let baseline_reload_count = reloader.get_reload_count();
+    let baseline_acceptor = reloader.get_acceptor();
 
     let (invalid_certificate_pem, _, _) = certificate_pair(year - 1, year + 6);
     replace_file(&config.cert_path, &invalid_certificate_pem);
     tokio::time::sleep(Duration::from_millis(350)).await;
-    assert_eq!(reloader.get_reload_count(), startup_reload_count);
-    assert!(Arc::ptr_eq(&old_acceptor, &reloader.get_acceptor()));
-    assert_served_certificate(&reloader, original).await;
+    assert_eq!(reloader.get_reload_count(), baseline_reload_count);
+    assert!(Arc::ptr_eq(&baseline_acceptor, &reloader.get_acceptor()));
+    assert_served_certificate(&reloader, baseline_certificate).await;
 
     let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 7);
+    let replacement_serial = certificate_serial_number(&certificate_pem);
     replace_file(&config.cert_path, &certificate_pem);
     replace_file(&config.key_path, &private_key_pem);
-    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
+    assert!(reloader.get_reload_count() > baseline_reload_count);
     assert_served_certificate(&reloader, replacement).await;
 }
 
@@ -249,14 +283,13 @@ async fn watcher_observes_symlink_target_writes_and_atomic_replacements() {
 
     let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
     reloader.clone().start_watching().unwrap();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let startup_reload_count = reloader.get_reload_count();
 
     let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 6);
+    let replacement_serial = certificate_serial_number(&certificate_pem);
     std::fs::write(&target_cert, certificate_pem).unwrap();
     std::fs::write(&target_key, private_key_pem).unwrap();
 
-    wait_for_reload(&reloader, startup_reload_count + 1).await;
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
     assert_served_certificate(&reloader, replacement).await;
 
     let replacement_targets = directory.path().join("replacement-targets");
@@ -266,21 +299,25 @@ async fn watcher_observes_symlink_target_writes_and_atomic_replacements() {
     let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 7);
     std::fs::write(&replacement_target_cert, certificate_pem).unwrap();
     std::fs::write(&replacement_target_key, private_key_pem).unwrap();
+    let replacement_serial =
+        certificate_serial_number(&std::fs::read_to_string(&replacement_target_cert).unwrap());
     replace_symlink(&config.cert_path, &replacement_target_cert);
     replace_symlink(&config.key_path, &replacement_target_key);
 
-    wait_for_reload(&reloader, startup_reload_count + 2).await;
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
     assert_served_certificate(&reloader, replacement).await;
 
     let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 8);
+    let replacement_serial = certificate_serial_number(&certificate_pem);
     replace_file(&replacement_target_cert, &certificate_pem);
     replace_file(&replacement_target_key, &private_key_pem);
-    wait_for_reload(&reloader, startup_reload_count + 3).await;
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
     assert_served_certificate(&reloader, replacement).await;
 
     let (certificate_pem, private_key_pem, replacement) = certificate_pair(year - 1, year + 9);
+    let replacement_serial = certificate_serial_number(&certificate_pem);
     std::fs::write(&replacement_target_cert, certificate_pem).unwrap();
     std::fs::write(&replacement_target_key, private_key_pem).unwrap();
-    wait_for_reload(&reloader, startup_reload_count + 4).await;
+    wait_for_certificate_serial(&reloader, &replacement_serial).await;
     assert_served_certificate(&reloader, replacement).await;
 }
