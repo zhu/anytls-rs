@@ -8,6 +8,7 @@ use crate::util::{
     AnyTlsError, Result, StringMap, authenticate_client, configure_tcp_stream, hash_password,
 };
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -229,7 +230,7 @@ impl Server {
                         // The permit covers TLS, authentication, and the complete session.
                         let _permit = permit;
                         if let Err(error) =
-                            handle_connection(stream, handshake_permit, context).await
+                            handle_connection((stream, addr), handshake_permit, context).await
                         {
                             tracing::debug!("[Server] Connection ended: {}", error);
                         }
@@ -276,7 +277,7 @@ fn next_accept_backoff(current: Duration) -> Duration {
 
 /// Handle a single TCP connection
 async fn handle_connection(
-    tcp_stream: tokio::net::TcpStream,
+    (tcp_stream, peer_addr): (tokio::net::TcpStream, SocketAddr),
     handshake_permit: OwnedSemaphorePermit,
     context: ConnectionContext,
 ) -> Result<()> {
@@ -292,11 +293,7 @@ async fn handle_connection(
         total_streams,
         inbound_bytes,
     } = context;
-    let peer_addr = tcp_stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-    configure_tcp_stream(&tcp_stream, &peer_addr);
+    configure_tcp_stream(&tcp_stream, &peer_addr.to_string());
     let handshake_span = info_span!(
         "anytls.handshake",
         peer_addr = %peer_addr,
@@ -351,6 +348,7 @@ async fn handle_connection(
         total_streams,
         inbound_bytes,
     );
+    session.set_peer_addr(peer_addr);
     session.set_shutdown_receiver(shutdown);
     session.set_server_settings(server_settings.clone());
 
@@ -739,12 +737,12 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (tcp, _) = listener.accept().await.unwrap();
+        let accepted = listener.accept().await.unwrap();
         let tls_config = server.tls_config.read().unwrap().clone();
         let (context, _shutdown_tx) = test_context(tls_config, Duration::from_millis(50));
         let result = timeout(
             TEST_DEADLINE,
-            handle_connection(tcp, test_handshake_permit(), context),
+            handle_connection(accepted, test_handshake_permit(), context),
         )
         .await
         .unwrap();
@@ -776,7 +774,7 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (accepted, _) = listener.accept().await.unwrap();
+        let accepted = listener.accept().await.unwrap();
         let (context, _shutdown_tx) = test_context(
             Arc::new(TlsAcceptor::from(Arc::new(server_config))),
             Duration::from_millis(500),

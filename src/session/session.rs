@@ -10,6 +10,7 @@ use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{RwLock, Semaphore, mpsc, watch};
@@ -54,6 +55,7 @@ struct ServerStreamLimits {
 
 pub struct Session {
     id: u64,
+    peer_addr: Option<SocketAddr>,
     // Connection reader and writer (split TLS stream)
     reader: Arc<tokio::sync::Mutex<Box<dyn AsyncRead + Send + Unpin>>>,
     writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
@@ -145,6 +147,7 @@ impl Session {
     async fn handle_io_error(&self, context: &str, error: std::io::Error) -> AnyTlsError {
         tracing::error!(
             session_id = self.id(),
+            peer_addr = self.peer_addr.as_ref().map(tracing::field::display),
             ctx = context,
             "[Session] IO error during {}: {}",
             context,
@@ -184,6 +187,7 @@ impl Session {
 
         Self {
             id,
+            peer_addr: None,
             reader: Arc::new(tokio::sync::Mutex::new(Box::new(reader))),
             writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
             streams: Arc::new(RwLock::new(HashMap::new())),
@@ -266,6 +270,7 @@ impl Session {
 
         Self {
             id,
+            peer_addr: None,
             reader: Arc::new(tokio::sync::Mutex::new(Box::new(reader))),
             writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
             streams: Arc::new(RwLock::new(HashMap::new())),
@@ -301,6 +306,10 @@ impl Session {
     /// Session identifier (unique per runtime)
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn set_peer_addr(&mut self, peer_addr: SocketAddr) {
+        self.peer_addr = Some(peer_addr);
     }
 
     pub(crate) fn set_shutdown_receiver(&mut self, shutdown: watch::Receiver<bool>) {
