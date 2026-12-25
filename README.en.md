@@ -140,6 +140,7 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | `-p, --password <PASSWORD>` / `--password-file <FILE>` | Supply a nonempty shared password from one source |
 | `--drain-timeout <SECS>` | Grace period for existing streams on shutdown (default 30 seconds, 0 exits immediately) |
 | `--udp-init-timeout <SECS>` | Wait for the first byte of a UoT v2 request header (default 0, unlimited) |
+| `--observe-uot-pressure` | Log aggregate stream pressure and UoT reuse without closing streams (off by default, [field reference in Chinese](docs/SERVER_COMPATIBILITY.md#uot-压力观测)) |
 | `--max-streams-per-session <COUNT>` / `--max-streams <COUNT>` | Concurrent proxy streams per TLS session and across the server (defaults 16 and 256) |
 | `--cert <FILE>` / `--key <FILE>` | PEM certificate/private key (optional, auto-generate if not specified) |
 | `--watch-cert` | Enable certificate file watching for automatic hot-reload |

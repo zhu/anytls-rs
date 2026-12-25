@@ -1,4 +1,5 @@
 use crate::session::Stream;
+use crate::session::uot_observer::UotActivity;
 use bytes::{Buf, Bytes, BytesMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -64,14 +65,24 @@ pub(crate) struct StreamAdmission {
     _permits: Arc<AdmissionPermits>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdmissionFailure {
+    Session,
+    Global,
+}
+
 impl StreamAdmission {
-    pub(crate) fn acquire(per_session: &Arc<Semaphore>, total: &Arc<Semaphore>) -> Option<Self> {
-        let per_session = Arc::clone(per_session).try_acquire_owned().ok()?;
-        let total = match Arc::clone(total).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return None,
-        };
-        Some(Self {
+    pub(crate) fn acquire(
+        per_session: &Arc<Semaphore>,
+        total: &Arc<Semaphore>,
+    ) -> Result<Self, AdmissionFailure> {
+        let per_session = Arc::clone(per_session)
+            .try_acquire_owned()
+            .map_err(|_| AdmissionFailure::Session)?;
+        let total = Arc::clone(total)
+            .try_acquire_owned()
+            .map_err(|_| AdmissionFailure::Global)?;
+        Ok(Self {
             _permits: Arc::new(AdmissionPermits {
                 _per_session: per_session,
                 _total: total,
@@ -94,6 +105,7 @@ struct State {
     closed: bool,
     aborted: bool,
     slow_since: Option<Instant>,
+    uot: Option<Box<UotActivity>>,
 }
 
 /// A non-blocking, byte-accounted input queue for one server stream.
@@ -125,6 +137,7 @@ impl InboundFlow {
                 closed: false,
                 aborted: false,
                 slow_since: None,
+                uot: None,
             }),
             changed,
             terminal_cancelled,
@@ -132,6 +145,17 @@ impl InboundFlow {
             admission: Mutex::new(admission),
             admission_released,
         })
+    }
+
+    // Check eligibility and install a sample under the same lock as input.
+    // A fragment must either prevent selection or count as subsequent activity.
+    pub(crate) fn with_uot<T>(
+        &self,
+        f: impl FnOnce(&mut Option<Box<UotActivity>>, bool) -> T,
+    ) -> T {
+        let mut state = self.state.lock().expect("inbound flow poisoned");
+        let idle = !state.closed && state.pending_bytes == 0 && state.in_flight_bytes == 0;
+        f(&mut state.uot, idle)
     }
 
     pub(crate) fn enqueue(&self, data: Bytes) -> EnqueueResult {
@@ -142,14 +166,19 @@ impl InboundFlow {
         if state.closed {
             return EnqueueResult::Closed;
         }
+        // A new fragment is evidence of reuse even when the byte budget is full.
+        if let Some(activity) = state.uot.as_mut() {
+            activity.input();
+        }
         let Some(next_pending) = state.pending_bytes.checked_add(data.len()) else {
+            state.uot.take();
             return EnqueueResult::LimitExceeded;
         };
         let outstanding = next_pending + state.in_flight_bytes;
-        if outstanding > MAX_STREAM_BUFFERED_BYTES {
-            return EnqueueResult::LimitExceeded;
-        }
-        if !self.global_budget.try_reserve(data.len()) {
+        if outstanding > MAX_STREAM_BUFFERED_BYTES || !self.global_budget.try_reserve(data.len()) {
+            // The caller terminates overload after unlocking. Do not let a
+            // concurrent sweep sample this already rejected stream meanwhile.
+            state.uot.take();
             return EnqueueResult::LimitExceeded;
         }
 
@@ -246,6 +275,7 @@ impl InboundFlow {
     pub(crate) fn close_gracefully(&self) {
         let mut state = self.state.lock().expect("inbound flow poisoned");
         state.closed = true;
+        state.uot.take();
         drop(state);
         self.changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -260,6 +290,7 @@ impl InboundFlow {
             let pending = state.pending_bytes + state.in_flight_bytes;
             state.closed = true;
             state.aborted = true;
+            state.uot.take();
             state.slow_since = None;
             state.in_flight_bytes = 0;
             state.pending_bytes = 0;

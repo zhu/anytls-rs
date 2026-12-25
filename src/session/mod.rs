@@ -3,6 +3,7 @@ pub(crate) mod flow_control;
 pub mod session;
 pub mod stream;
 pub mod stream_reader;
+pub(crate) mod uot_observer;
 
 pub use session::{Session, SessionHeartbeatConfig};
 pub use stream::Stream;

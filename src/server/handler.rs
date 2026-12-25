@@ -103,7 +103,9 @@ async fn handle_proxy_stream(
                 .map_err(|_| AnyTlsError::Protocol("SOCKS address timeout (15s)".into()))?
         }).await?;
         tracing::info!(stream_id, host = %destination.addr, port = destination.port, "Proxy destination");
-        if let Some(version) = uot_version(&destination.addr) {
+        let version = uot_version(&destination.addr);
+        let _active = session.uot_observer().map(|observer| observer.active_proxy(version.is_some()));
+        if let Some(version) = version {
             if peer_version >= 2 && !stream.is_closed() {
                 finish_control_frame(&stream, &session, &mut close_deadline,
                     Frame::control(Command::SynAck, stream_id)).await?;
@@ -115,6 +117,7 @@ async fn handle_proxy_stream(
                     UotVersion::V2 => crate::server::udp_proxy::handle_udp_over_tcp_with_timeout(
                         stream.clone(),
                         udp_init_timeout,
+                        &session,
                     ).await,
                 }
             }).await

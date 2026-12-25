@@ -4,6 +4,7 @@ use crate::padding::PaddingFactory;
 use crate::server::handler::TcpProxyHandler;
 use crate::session::Session;
 use crate::session::flow_control::InboundByteBudget;
+use crate::session::uot_observer::UotObserver;
 use crate::util::{
     AnyTlsError, Result, StringMap, authenticate_client, configure_tcp_stream, hash_password,
 };
@@ -14,6 +15,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::{self, MissedTickBehavior};
 use tokio_rustls::TlsAcceptor;
 use tracing::{Instrument, field, info_span};
 
@@ -32,6 +34,7 @@ struct ConnectionContext {
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
     udp_init_timeout: Duration,
+    uot_observer: Option<Arc<UotObserver>>,
     server_settings: Option<StringMap>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -47,6 +50,7 @@ pub struct Server {
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
     udp_init_timeout: Duration,
+    uot_observer: Option<Arc<UotObserver>>,
     server_settings: Option<StringMap>,
     connection_limit: Arc<Semaphore>,
     handshake_timeout: Duration,
@@ -86,6 +90,7 @@ impl Server {
             padding,
             on_new_stream: None,
             udp_init_timeout: Duration::ZERO,
+            uot_observer: None,
             server_settings,
             connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -99,6 +104,12 @@ impl Server {
     /// Zero (the default) allows clients to defer the request until their first datagram.
     pub fn with_udp_init_timeout(mut self, timeout: Duration) -> Self {
         self.udp_init_timeout = timeout;
+        self
+    }
+
+    /// Enable aggregate UoT stream admission observation.
+    pub fn with_uot_pressure_observation(mut self, enabled: bool) -> Self {
+        self.uot_observer = enabled.then(|| Arc::new(UotObserver::default()));
         self
     }
 
@@ -170,15 +181,35 @@ impl Server {
         drain_timeout: Duration,
     ) -> Result<()> {
         tracing::info!("[Server] Listening on {}", listener.local_addr()?);
+        if self.uot_observer.is_some() {
+            tracing::info!("[Server] UoT pressure observation enabled");
+        }
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut observation_interval = self.uot_observer.as_ref().map(|_| {
+            let start = time::Instant::now() + Duration::from_secs(1);
+            let mut interval = time::interval_at(start, Duration::from_secs(1));
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            interval
+        });
         tokio::pin!(shutdown);
         let mut accept_backoff = ACCEPT_BACKOFF_MIN;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
+                _ = async {
+                    if let Some(interval) = observation_interval.as_mut() {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(observer) = &self.uot_observer {
+                        observer.tick(&self.stream_limit);
+                    }
+                }
                 result = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = result {
                         tracing::error!("[Server] Connection task failed: {}", error);
@@ -217,6 +248,7 @@ impl Server {
                         padding: Arc::clone(&self.padding),
                         on_new_stream: self.on_new_stream.clone(),
                         udp_init_timeout: self.udp_init_timeout,
+                        uot_observer: self.uot_observer.clone(),
                         server_settings: self.server_settings.clone(),
                         handshake_timeout: self.handshake_timeout,
                         shutdown: shutdown_rx.clone(),
@@ -266,6 +298,9 @@ impl Server {
             connections.abort_all();
         }
         while connections.join_next().await.is_some() {}
+        if let Some(observer) = &self.uot_observer {
+            observer.report(&self.stream_limit, &shutdown_rx);
+        }
         Ok(())
     }
 }
@@ -290,6 +325,7 @@ async fn handle_connection(
         padding,
         on_new_stream,
         udp_init_timeout,
+        uot_observer,
         server_settings,
         handshake_timeout,
         mut shutdown,
@@ -351,6 +387,7 @@ async fn handle_connection(
         max_streams_per_session,
         total_streams,
         inbound_bytes,
+        uot_observer,
     );
     session.set_peer_addr(peer_addr);
     session.set_shutdown_receiver(shutdown);
@@ -530,6 +567,7 @@ mod tests {
                 padding: PaddingFactory::default(),
                 on_new_stream: None,
                 udp_init_timeout: Duration::ZERO,
+                uot_observer: None,
                 server_settings: None,
                 handshake_timeout,
                 shutdown,
@@ -1417,6 +1455,81 @@ mod tests {
         expect_accepted(&mut accepted_rx, 3).await;
 
         second.send(Frame::control(Command::Fin, 3)).await;
+        drop(first);
+        drop(second);
+        running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn uot_pressure_observation_keeps_admission_protocol_and_reuses_released_slots() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_limits(1, 1)
+        .unwrap()
+        .with_uot_pressure_observation(true)
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.clone()).unwrap();
+            tokio::spawn(async move {
+                stream.closed().await;
+                stream.release_admission();
+            });
+        });
+        let observer = server.uot_observer.as_ref().unwrap().clone();
+        let total_streams = server.stream_limit.clone();
+        let running = RunningServer::start(server, client_config).await;
+        let mut first = running.connect().await;
+        let mut second = running.connect().await;
+        first.settings().await;
+        second.settings().await;
+
+        first.send(Frame::control(Command::Syn, 1)).await;
+        let accepted = timeout(TEST_DEADLINE, accepted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.id(), 1);
+        drop(accepted);
+
+        first.send(Frame::control(Command::Syn, 2)).await;
+        let local_rejection = first.frame_for(Command::SynAck, 2).await;
+        assert_eq!(
+            local_rejection.data,
+            Bytes::from_static(b"server stream limit reached")
+        );
+
+        second.send(Frame::control(Command::Syn, 1)).await;
+        let global_rejection = second.frame_for(Command::SynAck, 1).await;
+        assert_eq!(
+            global_rejection.data,
+            Bytes::from_static(b"server stream limit reached")
+        );
+        assert_eq!(observer.rejection_counts(), (1, 1, 0));
+
+        first.send(Frame::control(Command::Fin, 1)).await;
+        timeout(TEST_DEADLINE, async {
+            while total_streams.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN should release the global stream permit");
+
+        second.send(Frame::control(Command::Syn, 2)).await;
+        let reused = timeout(TEST_DEADLINE, accepted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.id(), 2);
+        assert_eq!(observer.rejection_counts(), (1, 1, 0));
+        drop(reused);
+
+        second.send(Frame::control(Command::Fin, 2)).await;
         drop(first);
         drop(second);
         running.stop().await;

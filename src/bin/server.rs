@@ -47,6 +47,7 @@ async fn run() -> Result<()> {
     let mut max_streams = DEFAULT_MAX_STREAMS;
     let mut handshake_timeout_secs = 15;
     let mut udp_init_timeout_secs: u64 = 0;
+    let mut observe_uot_pressure = false;
     let mut drain_timeout_secs: u64 = 30;
 
     while let Some(arg) = args.next() {
@@ -109,6 +110,9 @@ async fn run() -> Result<()> {
             }
             "--show-cert-info" => {
                 show_cert_info = true;
+            }
+            "--observe-uot-pressure" => {
+                observe_uot_pressure = true;
             }
             "--expiry-warning-days" => {
                 let value = args
@@ -190,6 +194,9 @@ async fn run() -> Result<()> {
                 );
                 println!(
                     "      --udp-init-timeout SECS  Wait for the first UoT v2 header byte (default: 0, unlimited)"
+                );
+                println!(
+                    "      --observe-uot-pressure  Report stream admission pressure (default: disabled)"
                 );
                 println!(
                     "      --drain-timeout SECS    Shutdown grace period (default: 30, 0 exits immediately)"
@@ -321,7 +328,8 @@ async fn run() -> Result<()> {
         Server::new_with_reloadable_tls(&password, tls_acceptor_ref, padding, server_settings)
             .with_connection_limits(max_connections, Duration::from_secs(handshake_timeout_secs))?
             .with_udp_init_timeout(Duration::from_secs(udp_init_timeout_secs))
-            .with_stream_limits(max_streams_per_session, max_streams)?;
+            .with_stream_limits(max_streams_per_session, max_streams)?
+            .with_uot_pressure_observation(observe_uot_pressure);
 
     if let Some(ref reloader) = cert_reloader {
         if watch_cert {

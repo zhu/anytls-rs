@@ -5,6 +5,7 @@ use crate::protocol::{Command, Frame, FrameCodec, MAX_FRAME_PAYLOAD_SIZE};
 use crate::session::flow_control::{
     EnqueueResult, InboundByteBudget, InboundFlow, ServerFlowRegistry, StreamAdmission,
 };
+use crate::session::uot_observer::UotObserver;
 use crate::session::{STREAM_CHANNEL_CAPACITY, Stream};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
@@ -52,6 +53,7 @@ struct ServerStreamLimits {
     total: Arc<Semaphore>,
     inbound_bytes: Arc<InboundByteBudget>,
     flows: Arc<ServerFlowRegistry>,
+    uot_observer: Option<Arc<UotObserver>>,
 }
 
 pub struct Session {
@@ -237,6 +239,7 @@ impl Session {
         max_streams_per_session: usize,
         total_streams: Arc<Semaphore>,
         inbound_bytes: Arc<InboundByteBudget>,
+        uot_observer: Option<Arc<UotObserver>>,
     ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -253,6 +256,7 @@ impl Session {
                 total: total_streams,
                 inbound_bytes,
                 flows: ServerFlowRegistry::new(),
+                uot_observer,
             }),
         )
     }
@@ -317,6 +321,16 @@ impl Session {
 
     pub(crate) fn set_shutdown_receiver(&mut self, shutdown: watch::Receiver<bool>) {
         self.shutdown = shutdown;
+    }
+
+    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn uot_observer(&self) -> Option<&Arc<UotObserver>> {
+        self.server_stream_limits
+            .as_ref()
+            .and_then(|limits| limits.uot_observer.as_ref())
     }
 
     pub(crate) async fn wait_for_shutdown_and_drain(&self) {
@@ -781,16 +795,26 @@ impl Session {
                         // cannot race past a SYN that has already been admitted.
                         let shutdown = self.shutdown.borrow();
                         if *shutdown {
+                            if let Some(observer) = self.uot_observer() {
+                                observer.reject_shutdown();
+                            }
                             self.reject_stream_during_shutdown(stream_id);
                             return Ok(());
                         }
                         match &self.server_stream_limits {
                             Some(limits) => {
-                                let Some(admission) =
-                                    StreamAdmission::acquire(&limits.per_session, &limits.total)
-                                else {
-                                    self.reject_stream_limit(stream_id);
-                                    return Ok(());
+                                let admission = match StreamAdmission::acquire(
+                                    &limits.per_session,
+                                    &limits.total,
+                                ) {
+                                    Ok(admission) => admission,
+                                    Err(reason) => {
+                                        if let Some(observer) = &limits.uot_observer {
+                                            observer.reject(reason);
+                                        }
+                                        self.reject_stream_limit(stream_id);
+                                        return Ok(());
+                                    }
                                 };
                                 Some((limits, admission))
                             }
@@ -1849,6 +1873,7 @@ mod tests {
             1,
             Arc::new(Semaphore::new(1)),
             Arc::new(InboundByteBudget::default()),
+            None,
         );
         let (shutdown_tx, shutdown) = watch::channel(false);
         session.set_shutdown_receiver(shutdown);

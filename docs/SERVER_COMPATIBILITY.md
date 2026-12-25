@@ -126,6 +126,27 @@ AnyTLS FIN 表示整个流关闭，不提供 TCP 半关闭语义。收到流级 
 
 `Server` 负责在正常或强制关停时回收其流和额度。自定义 callback 返回后仍可持有流，关闭后的句柄无需由调用方丢弃才释放服务端资源。自行构建低层 `Session::new_server` 的调用方继续管理自己的转发与资源。
 
+### UoT 压力观测
+
+在原启动命令中加 `--observe-uot-pressure`，或在构造 Server 时调用 `with_uot_pressure_observation(true)`。默认关闭。启用后每秒检查一次，约每分钟以及监听器排空结束时输出 INFO 汇总，可筛选 `component="uot_pressure"`。日志过滤需允许 INFO。多个监听器共用一个 Server 时共享计数。移除参数重启即可停用。观测不会发送 FIN、改动额度或延长空闲流寿命。
+
+先查看相邻两次汇总的计数增量。计数随 Server 重新创建而清零，快照字段不用求差。
+
+| 字段 | 含义 |
+| --- | --- |
+| `session_rejected`、`global_rejected`、`shutdown_rejected` | 会话满、全局满、停机拒绝的 SYN 累计次数。先检查停机，再申请会话和全局许可，按首个失败原因计数。拒绝时尚不知道请求的协议 |
+| `available`、`tcp_active`、`uot_active` | 当前可用全局许可、内置处理器已识别且尚未退出的 TCP 和 UoT 数。UoT 包括等待初始化的流。不含尚未识别的请求、自定义回调及处理器退出后仍占名额的终止帧 |
+| `tcp_at_last_global_reject`、`uot_at_last_global_reject` | 最近一次全局拒绝时上述两类活跃数的近似快照。没有全局拒绝时均为零 |
+| `last_scan_candidates`、`last_scan_replied_idle` | 最近一轮选择前的无回复候选数，以及上行同样少、收到过 1 至 3 个回包且双向静默至少 120 秒的对照流数 |
+| `pressure_ticks`、`pressure_with_candidates`、`peak_pressure_candidates` | 连续两个整秒窗口都有全局拒绝的扫描次数、其中存在候选的次数、压力轮中单轮候选数峰值 |
+| `proposed`、`selected`、`stale` | 累计建议数、复核通过的唯一样本数、复核失效数 |
+| `up_5s`、`down_5s` 等 | 从选中起 5、30、60、300 秒内再次活动的累计样本数。只按首次活动方向统计，分别为新输入（含分片和因字节预算不足被拒的输入）和 UDP 回包。时间桶包含较短桶，不要相加 |
+| `quiet_300s`、`censored`、`pending` | 观察超过 300 秒仍静默、窗口结束前流已终止、仍在观察的样本数。提前结束和仍在观察均不能算作未复用 |
+
+候选仅限内置 v2 connect 流。已成功发出 1 至 3 个数据报、合计不超过 4096 字节、无回复、静默至少 60 秒且没有待交付输入时才可能入样。连续两个窗口均有全局拒绝后，以本窗拒绝数和 4 中的较小值减去可用许可，按最久静默优先，每轮每会话至多一条，滚动 60 秒至多建议 32 条。一次跨窗突发也可能触发。已入样的流不会重复入样。DEBUG 级别会逐轮记录压力下的需求、可用许可、建议上限、候选及对照流数，并记录复核失效的原因。
+
+例如，`selected=8 up_300s=2 down_300s=2 quiet_300s=0 censored=4 pending=0` 表明至少 4 条后来有活动，另 4 条提前结束。选中量不能直接换算为能减少的拒绝数。进程异常退出可能丢失最后一次汇总后的数据。新增汇总不记录地址、载荷或凭据。详见[选择规则](https://github.com/zhu/anytls-rs/blob/main/docs/adr/0003-uot-pressure.md)及[实验与局限](https://github.com/zhu/anytls-rs/blob/main/docs/experiments/uot-pressure.md)。
+
 ## 重现验证
 
 需要 Rust stable 和 Go 1.24 或更新版本。各测试只访问本机回环目标；首次构建会下载固定依赖。

@@ -6,7 +6,8 @@
 //! UoT address types 0/1/2 for IPv4/IPv6/domain. Responses carry the UDP source.
 //! Version 1 uses the same unconnected packet format without an initial request.
 
-use crate::session::{Stream, StreamReader};
+use crate::session::uot_observer::Registration;
+use crate::session::{Session, Stream, StreamReader};
 use crate::util::{AnyTlsError, Result, resolve_host_addresses_with_cache};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::future::pending;
@@ -25,22 +26,28 @@ const INITIAL_REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Handle a version 2 stream addressed to `sp.v2.udp-over-tcp.arpa`.
 pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
-    proxy(stream, true, Duration::ZERO).await
+    proxy(stream, true, Duration::ZERO, None).await
 }
 
 pub(super) async fn handle_udp_over_tcp_with_timeout(
     stream: Arc<Stream>,
     first_byte_timeout: Duration,
+    session: &Session,
 ) -> Result<()> {
-    proxy(stream, true, first_byte_timeout).await
+    proxy(stream, true, first_byte_timeout, Some(session)).await
 }
 
 /// Handle a legacy version 1 stream addressed to `sp.udp-over-tcp.arpa`.
 pub async fn handle_udp_over_tcp_v1(stream: Arc<Stream>) -> Result<()> {
-    proxy(stream, false, Duration::ZERO).await
+    proxy(stream, false, Duration::ZERO, None).await
 }
 
-async fn proxy(stream: Arc<Stream>, version_two: bool, first_byte_timeout: Duration) -> Result<()> {
+async fn proxy(
+    stream: Arc<Stream>,
+    version_two: bool,
+    first_byte_timeout: Duration,
+    session: Option<&Session>,
+) -> Result<()> {
     let span = info_span!(
         "anytls.udp.proxy",
         stream_id = stream.id(),
@@ -53,9 +60,17 @@ async fn proxy(stream: Arc<Stream>, version_two: bool, first_byte_timeout: Durat
     );
     let stats = UdpStats::default();
     let result = async {
+        let mut observation = None;
         let targets = if version_two {
             let mut reader = stream.reader().lock().await;
-            read_initial_request(&mut reader, first_byte_timeout).await?
+            let targets = read_initial_request(&mut reader, first_byte_timeout).await?;
+            if targets.is_some() && let Some(session) = session
+                && let Some(observer) = session.uot_observer()
+                && let Some(flow) = reader.flow()
+            {
+                observation = Some(observer.register((session.id(), stream.id()), flow, session.shutdown_receiver()));
+            }
+            targets
         } else {
             None
         };
@@ -63,8 +78,8 @@ async fn proxy(stream: Arc<Stream>, version_two: bool, first_byte_timeout: Durat
         let sockets = UdpSockets::default();
 
         tokio::select! {
-            result = stream_to_udp(&stream, &sockets, targets.as_deref(), &stats) => result,
-            result = udp_to_stream(&stream, &sockets, targets.is_some(), &stats) => result,
+            result = stream_to_udp(&stream, &sockets, targets.as_deref(), &stats, observation.as_ref()) => result,
+            result = udp_to_stream(&stream, &sockets, targets.is_some(), &stats, observation.as_ref()) => result,
         }
     }
     .instrument(span.clone())
@@ -328,6 +343,7 @@ async fn stream_to_udp(
     sockets: &UdpSockets,
     connected_targets: Option<&[SocketAddr]>,
     stats: &UdpStats,
+    observation: Option<&Registration<'_>>,
 ) -> Result<()> {
     let mut reader = stream.reader().lock().await;
     while let Some(UdpPacket {
@@ -349,6 +365,10 @@ async fn stream_to_udp(
                 io::Error::new(io::ErrorKind::WriteZero, "Incomplete UDP datagram send").into(),
             );
         }
+        // Publish activity before the last in-flight byte stops protecting this packet.
+        if let Some(observation) = observation {
+            observation.sent(sent);
+        }
         stream.acknowledge_all_input_delivery();
         stats.packets_out.fetch_add(1, Ordering::Relaxed);
         stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
@@ -361,10 +381,14 @@ async fn udp_to_stream(
     sockets: &UdpSockets,
     is_connect: bool,
     stats: &UdpStats,
+    observation: Option<&Registration<'_>>,
 ) -> Result<()> {
     let mut buf = vec![0; MAX_UDP_PACKET_SIZE + 1];
     loop {
         let (length, source) = sockets.recv_from(&mut buf).await?;
+        if let Some(observation) = observation {
+            observation.received();
+        }
         if length > MAX_UDP_PACKET_SIZE {
             return Err(AnyTlsError::Protocol(
                 "truncated or oversized UDP datagram".into(),
