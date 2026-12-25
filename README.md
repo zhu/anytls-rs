@@ -158,8 +158,10 @@ anytls-rs/
 
 **信号处理**（Unix/Linux/macOS）：
 
-- `SIGTERM` / `SIGINT` 停止接入，立即关闭空闲会话。活跃会话排空后关闭，最迟等待到停机期限。[systemd 部署示例](examples/systemd/anytls-server.service)
+- `SIGTERM` / `SIGINT` 停止接入，立即关闭空闲会话。活跃会话排空后关闭，最迟等待到停机期限。
 - `SIGHUP`: 手动触发证书重载（`kill -HUP <pid>` 或 `killall -HUP anytls-server`）
+
+Linux 发布包的 `examples/systemd/` 提供服务单元和参数模板，`scripts/update-server.py` 用于更新已安装的服务。示例使用 `/opt/anytls`。升级不会覆盖更新脚本、服务单元或环境文件。参见[部署、证书重载和升级](docs/TLS_CERT_RELOAD_GUIDE.md)与[日志指南](docs/LOGGING_GUIDE.md)。
 
 ### anytls-client
 

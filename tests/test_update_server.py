@@ -154,6 +154,9 @@ class UpdateServerTests(unittest.TestCase):
             self._add_file(tar, "./LICENSE", b"new license\n", 0o644)
             self._add_file(tar, "./README.md", b"new documentation\n", 0o644)
             self._add_file(tar, "./server.env", b"must not install\n", 0o600)
+            self._add_file(tar, "./scripts/update-server.py", b"packaged updater\n", 0o755)
+            self._add_file(tar, "./examples/systemd/anytls-server.service", b"example unit\n", 0o644)
+            self._add_file(tar, "./examples/systemd/server.env", b"example arguments\n", 0o644)
             self._add_dir(tar, "./docs/")
             self._add_file(tar, "./docs/RELEASE_NOTES.md", b"release notes\n", 0o644)
             if symlink:
@@ -253,12 +256,21 @@ class UpdateServerTests(unittest.TestCase):
         return result, output.getvalue(), error.getvalue()
 
     def test_installs_verified_release_and_preserves_deployment_config(self):
+        updater = self.install_dir / "scripts/update-server.py"
+        updater.parent.mkdir()
+        updater.write_text("local updater\n")
+        unit = self.install_dir / "examples/systemd/anytls-server.service"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("local service\n")
         result, output, error = self._run("--service", "anytls-server.service")
         self.assertEqual(result, 0, error)
         self.assertIn("0.5.7-custom.2", output)
         version = subprocess.run([str(self.install_dir / "anytls-server"), "--version"], check=True, capture_output=True, text=True)
         self.assertEqual(version.stdout.strip(), "anytls-server 0.5.7-custom.2")
         self.assertEqual((self.install_dir / "server.env").read_text(), "PASSWORD=deployed-value\n")
+        self.assertEqual(updater.read_text(), "local updater\n")
+        self.assertEqual(unit.read_text(), "local service\n")
+        self.assertFalse((unit.parent / "server.env").exists())
         self.assertEqual((self.install_dir / "README.md").read_text(), "new documentation\n")
         self.assertTrue((self.install_dir / "docs/RELEASE_NOTES.md").is_file())
         client = self.install_dir / "anytls-client"

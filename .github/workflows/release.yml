@@ -78,6 +78,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
+      - name: Test Linux updates and deployment file preservation
+        run: python3 -B -m unittest discover -s tests -p 'test_update_server.py'
       - run: cargo build --locked --bin anytls-server
       - name: Test dae transport and anytls-go reference
         run: |
@@ -219,10 +221,16 @@ jobs:
           VERSION="$ARCHIVE_VERSION"
           ARTIFACT_NAME="${{ matrix.artifact_name }}-${VERSION}"
           ARTIFACT_DIR="release"
-          mkdir -p "${ARTIFACT_DIR}"
+          mkdir "${ARTIFACT_DIR}"
           cp LICENSE README.md README.en.md "${ARTIFACT_DIR}/"
           mkdir -p "${ARTIFACT_DIR}/docs"
           cp docs/SERVER_COMPATIBILITY.md docs/DEPENDENCY_AUDIT.md docs/DEPENDENCY_AUDIT.json "${ARTIFACT_DIR}/docs/"
+          cp docs/TLS_CERT_RELOAD_GUIDE.md docs/LOGGING_GUIDE.md "${ARTIFACT_DIR}/docs/"
+          if [[ "${{ matrix.target }}" == *-linux-* ]]; then
+            mkdir -p "${ARTIFACT_DIR}/scripts" "${ARTIFACT_DIR}/examples/systemd"
+            install -m 0755 scripts/update-server.py "${ARTIFACT_DIR}/scripts/"
+            install -m 0644 examples/systemd/anytls-server.service examples/systemd/server.env "${ARTIFACT_DIR}/examples/systemd/"
+          fi
           if [ -f docs/CHANGELOG.md ]; then
             cp docs/CHANGELOG.md "${ARTIFACT_DIR}/docs/"
           fi
@@ -245,8 +253,18 @@ jobs:
             ARTIFACT_PATH="${ARTIFACT_NAME}.tar.gz"
             tar czf "${ARTIFACT_PATH}" -C "${ARTIFACT_DIR}" .
           fi
-          echo "ARTIFACT_PATH=${ARTIFACT_PATH}" >> $GITHUB_ENV
-      
+          echo "ARTIFACT_PATH=${ARTIFACT_PATH}" >> "$GITHUB_ENV"
+
+      - name: Check the Linux deployment files in the archive
+        if: runner.os == 'Linux'
+        run: |
+          check_dir="$(mktemp -d)"
+          tar -xzf "$ARTIFACT_PATH" -C "$check_dir"
+          "$check_dir/scripts/update-server.py" --help > /dev/null
+          for file in examples/systemd/{anytls-server.service,server.env} docs/{TLS_CERT_RELOAD_GUIDE,LOGGING_GUIDE}.md; do
+            cmp "$file" "$check_dir/$file"
+          done
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -312,6 +330,8 @@ jobs:
           ## Downloads
 
           Archives include `anytls-server`, `anytls-client`, documentation, and LICENSE.
+          Linux archives also include `scripts/update-server.py` and systemd examples
+          in `examples/systemd/`. See `docs/TLS_CERT_RELOAD_GUIDE.md` for setup and upgrades.
           Use the archive matching your operating system and CPU. Each archive has a
           SHA256 file; verify on Linux/macOS with `shasum -a 256 -c <archive>.sha256`.
           Custom releases are distributed here, not through crates.io.
