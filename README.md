@@ -154,7 +154,7 @@ anytls-rs/
 
 **信号处理**（Unix/Linux/macOS）：
 
-- `SIGTERM` / `SIGINT`：停止接入并排空现有流。[systemd 部署示例](examples/systemd/anytls-server.service)
+- `SIGTERM` / `SIGINT` 停止接入，立即关闭空闲会话。活跃会话排空后关闭，最迟等待到停机期限。[systemd 部署示例](examples/systemd/anytls-server.service)
 - `SIGHUP`: 手动触发证书重载（`kill -HUP <pid>` 或 `killall -HUP anytls-server`）
 
 ### anytls-client

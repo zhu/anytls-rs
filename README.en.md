@@ -153,7 +153,7 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 
 **Signal Handling** (Unix/Linux/macOS):
 
-- `SIGTERM` / `SIGINT` stop admission and drain existing streams. [Example systemd unit](examples/systemd/anytls-server.service)
+- `SIGTERM` / `SIGINT` stop admission and close idle sessions immediately. Active sessions close once drained or at the shared deadline. [Example systemd unit](examples/systemd/anytls-server.service)
 - `SIGHUP`: Manually trigger certificate reload (`kill -HUP <pid>` or `killall -HUP anytls-server`)
 
 ### anytls-client

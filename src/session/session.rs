@@ -48,6 +48,7 @@ enum StreamReceiver {
 
 struct ServerStreamLimits {
     per_session: Arc<Semaphore>,
+    capacity: u32,
     total: Arc<Semaphore>,
     inbound_bytes: Arc<InboundByteBudget>,
     flows: Arc<ServerFlowRegistry>,
@@ -241,12 +242,14 @@ impl Session {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
+        let max_streams_per_session = max_streams_per_session.min(u32::MAX as usize);
         Self::new_server_with_policy(
             reader,
             writer,
             padding,
             Some(ServerStreamLimits {
                 per_session: Arc::new(Semaphore::new(max_streams_per_session)),
+                capacity: max_streams_per_session as u32,
                 total: total_streams,
                 inbound_bytes,
                 flows: ServerFlowRegistry::new(),
@@ -314,6 +317,28 @@ impl Session {
 
     pub(crate) fn set_shutdown_receiver(&mut self, shutdown: watch::Receiver<bool>) {
         self.shutdown = shutdown;
+    }
+
+    pub(crate) async fn wait_for_shutdown_and_drain(&self) {
+        let Some(limits) = &self.server_stream_limits else {
+            std::future::pending::<()>().await;
+            return;
+        };
+
+        let mut shutdown = self.shutdown.clone();
+        while !*shutdown.borrow() {
+            if shutdown.changed().await.is_err() {
+                // A lost sender is not a shutdown request. Keep the session
+                // alive until its owner closes it or sends the real signal.
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let _all_streams = limits
+            .per_session
+            .acquire_many(limits.capacity)
+            .await
+            .expect("session lifecycle semaphore is never closed");
     }
 
     fn reject_stream_during_shutdown(&self, stream_id: u32) {
@@ -751,22 +776,33 @@ impl Session {
                     }
                     self.last_peer_stream_id
                         .store(stream_id, std::sync::atomic::Ordering::Relaxed);
-                    if *self.shutdown.borrow() {
-                        self.reject_stream_during_shutdown(stream_id);
-                        return Ok(());
-                    }
+                    let admission = {
+                        // Hold this watch borrow through try_acquire so shutdown
+                        // cannot race past a SYN that has already been admitted.
+                        let shutdown = self.shutdown.borrow();
+                        if *shutdown {
+                            self.reject_stream_during_shutdown(stream_id);
+                            return Ok(());
+                        }
+                        match &self.server_stream_limits {
+                            Some(limits) => {
+                                let Some(admission) =
+                                    StreamAdmission::acquire(&limits.per_session, &limits.total)
+                                else {
+                                    self.reject_stream_limit(stream_id);
+                                    return Ok(());
+                                };
+                                Some((limits, admission))
+                            }
+                            None => None,
+                        }
+                    };
                     tracing::debug!(
                         session_id = session_id,
                         "[Session] Received SYN for stream {} (server side)",
                         stream_id
                     );
-                    let (reader, receiver) = if let Some(limits) = &self.server_stream_limits {
-                        let Some(admission) =
-                            StreamAdmission::acquire(&limits.per_session, &limits.total)
-                        else {
-                            self.reject_stream_limit(stream_id);
-                            return Ok(());
-                        };
+                    let (reader, receiver) = if let Some((limits, admission)) = admission {
                         let flow = InboundFlow::new(limits.inbound_bytes.clone(), Some(admission));
                         (
                             crate::session::StreamReader::new_with_flow(stream_id, flow.clone()),
@@ -1783,6 +1819,50 @@ mod tests {
         assert_eq!(next_stream_id(&counter), Some(u32::MAX - 1));
         assert_eq!(next_stream_id(&counter), None);
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), u32::MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standalone_session_without_stream_limits_does_not_finish_shutdown_drain() {
+        let mut session =
+            Session::new_server(tokio::io::empty(), tokio::io::sink(), create_test_padding());
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        session.set_shutdown_receiver(shutdown);
+        shutdown_tx.send_replace(true);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                session.wait_for_shutdown_and_drain()
+            )
+            .await
+            .is_err(),
+            "a standalone session without admission limits has no drain permit source"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_shutdown_sender_does_not_finish_session_drain() {
+        let mut session = Session::new_server_with_limits(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            create_test_padding(),
+            1,
+            Arc::new(Semaphore::new(1)),
+            Arc::new(InboundByteBudget::default()),
+        );
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        session.set_shutdown_receiver(shutdown);
+        drop(shutdown_tx);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                session.wait_for_shutdown_and_drain()
+            )
+            .await
+            .is_err(),
+            "sender closure must not be interpreted as a shutdown request"
+        );
     }
 
     #[tokio::test]

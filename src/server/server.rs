@@ -397,6 +397,7 @@ async fn run_session(
 
     let result = tokio::select! {
         _ = session.closed() => Ok(()),
+        _ = session.wait_for_shutdown_and_drain() => Ok(()),
         result = tasks.join_next() => match result {
             Some(Ok(result)) => result,
             Some(Err(error)) => Err(AnyTlsError::Io(std::io::Error::other(error))),
@@ -876,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn shutdown_rejects_new_streams_while_existing_streams_drain_to_deadline() {
+    async fn shutdown_rejects_new_streams_and_drains_existing_streams_through_fin() {
         let (tls_acceptor, client_config) = tls_configs();
         let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
         let server = Server::new(
@@ -913,7 +914,7 @@ mod tests {
                         let _ = shutdown_rx.await;
                         let _ = shutdown_seen_tx.send(());
                     },
-                    Duration::from_millis(350),
+                    Duration::from_secs(2),
                 )
                 .await
         });
@@ -968,25 +969,36 @@ mod tests {
         let listener_probe = tokio::spawn(async move { TcpStream::connect(address).await });
 
         send_frame(&mut client, Frame::control(Command::Syn, 2)).await;
+        let rejection = timeout(TEST_DEADLINE, async {
+            loop {
+                let frame = read_frame(&mut client, &mut buffered).await;
+                if frame.cmd == Command::SynAck && frame.stream_id == 2 {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!rejection.data.is_empty());
         send_frame(&mut client, Frame::data(2, Bytes::from_static(b"rejected"))).await;
         send_frame(
             &mut client,
             Frame::data(1, Bytes::from_static(b"still draining")),
         )
         .await;
-        let mut saw_rejection = false;
         let mut saw_existing_stream_data = false;
         let mut saw_existing_stream_fin = false;
         timeout(TEST_DEADLINE, async {
-            while !saw_rejection || !saw_existing_stream_data || !saw_existing_stream_fin {
+            while !saw_existing_stream_data || !saw_existing_stream_fin {
                 let frame = read_frame(&mut client, &mut buffered).await;
-                if frame.cmd == Command::SynAck && frame.stream_id == 2 {
-                    assert!(!frame.data.is_empty());
-                    saw_rejection = true;
-                } else if frame.cmd == Command::Push && frame.stream_id == 1 {
+                if frame.cmd == Command::Push && frame.stream_id == 1 {
                     assert_eq!(frame.data, Bytes::from_static(b"still draining"));
                     saw_existing_stream_data = true;
                 } else if frame.cmd == Command::Fin && frame.stream_id == 1 {
+                    assert!(
+                        saw_existing_stream_data,
+                        "the server should write queued stream data before its FIN"
+                    );
                     saw_existing_stream_fin = true;
                 }
             }
@@ -1000,8 +1012,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            started.elapsed() >= Duration::from_millis(300),
-            "idle sessions should be bounded by the configured drain deadline"
+            started.elapsed() < Duration::from_secs(1),
+            "a session should finish draining after its stream FIN is written"
         );
         assert!(
             match timeout(TEST_DEADLINE, client.read(&mut [0])).await.unwrap() {
@@ -1014,7 +1026,7 @@ mod tests {
                 ),
                 Ok(_) => false,
             },
-            "hard drain cutoff should terminate the remaining TLS connection"
+            "a drained session should close its TLS connection"
         );
         assert!(
             timeout(Duration::from_secs(10), listener_probe)
@@ -1023,6 +1035,97 @@ mod tests {
                 .expect("listener-close probe task panicked")
                 .is_err(),
             "listener should reject a connection after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_closes_an_idle_session_without_waiting_for_the_deadline() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let server = Arc::new(Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        ));
+        let (address, shutdown_tx, serving) =
+            start_server_until(server, Duration::from_secs(2)).await;
+        let mut client = TestClient::connect(address, client_config).await;
+        client.settings().await;
+        client.frame_for(Command::ServerSettings, 0).await;
+
+        let started = tokio::time::Instant::now();
+        shutdown_tx.send(()).unwrap();
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "an idle session should close immediately after shutdown"
+        );
+        assert!(
+            matches!(
+                timeout(TEST_DEADLINE, client.stream.read(&mut [0]))
+                    .await
+                    .unwrap(),
+                Ok(0) | Err(_)
+            ),
+            "shutdown should close the idle TLS connection"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_force_closes_a_session_with_an_unfinished_stream_at_deadline() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Arc::new(
+            Server::new(
+                "test-password",
+                tls_acceptor,
+                PaddingFactory::default(),
+                None,
+            )
+            // Even a configured limit larger than the SID space must wait for this stream.
+            .with_stream_limits(Semaphore::MAX_PERMITS, 1)
+            .unwrap()
+            .with_stream_handler(move |stream| {
+                accepted_tx.send(stream.id()).unwrap();
+            }),
+        );
+        let drain_timeout = Duration::from_millis(200);
+        let (address, shutdown_tx, serving) = start_server_until(server, drain_timeout).await;
+        let mut client = TestClient::connect(address, client_config).await;
+        client.settings().await;
+        client.frame_for(Command::ServerSettings, 0).await;
+        client.send(Frame::control(Command::Syn, 1)).await;
+        expect_accepted(&mut accepted_rx, 1).await;
+
+        let started = tokio::time::Instant::now();
+        shutdown_tx.send(()).unwrap();
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            started.elapsed() >= drain_timeout.saturating_sub(Duration::from_millis(50)),
+            "an unfinished stream should remain admitted until the drain deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "an unfinished stream should be terminated at the shared drain deadline"
+        );
+        assert!(
+            matches!(
+                timeout(TEST_DEADLINE, client.stream.read(&mut [0]))
+                    .await
+                    .unwrap(),
+                Ok(0) | Err(_)
+            ),
+            "the shared deadline should close the remaining TLS connection"
         );
     }
 
