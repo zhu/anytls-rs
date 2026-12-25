@@ -68,8 +68,12 @@ impl DnsCache {
         Some(addresses)
     }
 
-    async fn insert(&self, host: String, addresses: Vec<IpAddr>) {
+    async fn insert(&self, host: String, addresses: Vec<IpAddr>, expires_at: Instant) {
         let mut cache = self.inner.write().await;
+        if expires_at <= Instant::now() {
+            return;
+        }
+
         if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&host) {
             let now = Instant::now();
             cache.retain(|_, entry| entry.expires_at > now);
@@ -86,7 +90,7 @@ impl DnsCache {
             host,
             CacheEntry {
                 addresses,
-                expires_at: Instant::now() + DEFAULT_TTL,
+                expires_at,
                 next_index: 1,
             },
         );
@@ -119,43 +123,32 @@ pub async fn resolve_host_addresses_with_cache(host: &str, port: u16) -> Result<
     }
 
     let resolver_opt = DNS_RESOLVER.read().await.clone();
-    let mut addresses: Vec<IpAddr> = if let Some(resolver) = resolver_opt {
-        let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.lookup_ip(host))
-            .await
-            .map_err(|_| {
-                AnyTlsError::Protocol(format!(
-                    "DNS resolution timeout ({}s) for {}",
-                    DNS_TIMEOUT.as_secs(),
-                    host
-                ))
-            })?
-            .map_err(|err| {
-                AnyTlsError::Io(Error::other(format!(
-                    "DNS resolution failed for {}: {}",
-                    host, err
-                )))
-            })?;
-        lookup.iter().collect()
-    } else {
-        let lookup_future = lookup_host((host, 0));
-        tokio::time::timeout(DNS_TIMEOUT, lookup_future)
-            .await
-            .map_err(|_| {
-                AnyTlsError::Protocol(format!(
-                    "DNS resolution timeout ({}s) for {}",
-                    DNS_TIMEOUT.as_secs(),
-                    host
-                ))
-            })?
-            .map_err(|err| {
-                AnyTlsError::Io(Error::other(format!(
-                    "DNS resolution failed for {}: {}",
-                    host, err
-                )))
-            })?
-            .map(|addr| addr.ip())
-            .collect::<Vec<_>>()
-    };
+    let (mut addresses, cache_expires_at) = tokio::time::timeout(DNS_TIMEOUT, async {
+        if let Some(resolver) = resolver_opt {
+            let lookup = resolver.lookup_ip(host).await.map_err(Error::other)?;
+            let expires_at = lookup.valid_until().min(Instant::now() + DEFAULT_TTL);
+            Ok::<_, Error>((lookup.iter().collect::<Vec<_>>(), expires_at))
+        } else {
+            let addresses = lookup_host((host, 0))
+                .await?
+                .map(|addr| addr.ip())
+                .collect();
+            Ok((addresses, Instant::now() + DEFAULT_TTL))
+        }
+    })
+    .await
+    .map_err(|_| {
+        AnyTlsError::Protocol(format!(
+            "DNS resolution timeout ({}s) for {}",
+            DNS_TIMEOUT.as_secs(),
+            host
+        ))
+    })?
+    .map_err(|err| {
+        AnyTlsError::Io(Error::other(format!(
+            "DNS resolution failed for {host}: {err}"
+        )))
+    })?;
 
     if addresses.is_empty() {
         return Err(AnyTlsError::Protocol(format!(
@@ -164,21 +157,20 @@ pub async fn resolve_host_addresses_with_cache(host: &str, port: u16) -> Result<
         )));
     }
 
-    // Sort to keep stability across runs (helps caching)
-    addresses.sort_unstable_by_key(|addr| match addr {
-        IpAddr::V4(ip) => (0, ip.octets().to_vec()),
-        IpAddr::V6(ip) => (1, ip.octets().to_vec()),
-    });
+    // IpAddr orders IPv4 before IPv6 and each family by address.
+    addresses.sort_unstable();
     addresses.dedup();
 
     debug!(
-        "[DNS] Resolved {} -> {} entries (ttl={}s)",
+        "[DNS] Resolved {} -> {} entries (cache lifetime={:?})",
         host,
         addresses.len(),
-        DEFAULT_TTL.as_secs()
+        cache_expires_at.saturating_duration_since(Instant::now())
     );
 
-    DNS_CACHE.insert(host.to_string(), addresses.clone()).await;
+    DNS_CACHE
+        .insert(host.to_string(), addresses.clone(), cache_expires_at)
+        .await;
     Ok(addresses
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
@@ -314,6 +306,7 @@ mod tests {
             .insert(
                 "example.test".into(),
                 vec![IpAddr::V4("192.0.2.1".parse().unwrap())],
+                Instant::now() + DEFAULT_TTL,
             )
             .await;
 
@@ -333,6 +326,7 @@ mod tests {
                     IpAddr::V4("192.0.2.1".parse().unwrap()),
                     IpAddr::V4("192.0.2.2".parse().unwrap()),
                 ],
+                Instant::now() + DEFAULT_TTL,
             )
             .await;
 
@@ -352,6 +346,7 @@ mod tests {
                 .insert(
                     format!("host-{index}.test"),
                     vec!["127.0.0.1".parse().unwrap()],
+                    Instant::now() + DEFAULT_TTL,
                 )
                 .await;
         }

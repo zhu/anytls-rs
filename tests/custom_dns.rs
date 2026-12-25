@@ -4,13 +4,14 @@ use anytls_rs::util::{AnyTlsError, resolve_host_addresses_with_cache, set_custom
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
 
 const IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 42);
+const IPV4_AFTER_TTL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 43);
 const IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 42);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -19,11 +20,12 @@ struct Requests {
     udp_answers: AtomicUsize,
     udp_truncated: AtomicUsize,
     tcp_answers: AtomicUsize,
+    address_changed: AtomicBool,
 }
 
 // Echo the transaction ID and question (including its original letter case).
 // The response omits any query EDNS options and contains one A or AAAA answer.
-fn answer(query: &[u8], truncate: bool) -> io::Result<Vec<u8>> {
+fn answer(query: &[u8], truncate: bool, ttl: u32, ipv4: Ipv4Addr) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid test DNS query");
     if query.len() < 17 || query[4..6] != [0, 1] {
         return Err(invalid());
@@ -42,7 +44,7 @@ fn answer(query: &[u8], truncate: bool) -> io::Result<Vec<u8>> {
     }
     let kind_class = query.get(end..end + 4).ok_or_else(invalid)?;
     let data = match u16::from_be_bytes([kind_class[0], kind_class[1]]) {
-        1 => IPV4.octets().to_vec(),
+        1 => ipv4.octets().to_vec(),
         28 => IPV6.octets().to_vec(),
         _ => return Err(invalid()),
     };
@@ -55,7 +57,7 @@ fn answer(query: &[u8], truncate: bool) -> io::Result<Vec<u8>> {
     if !truncate {
         response.extend_from_slice(&[0xc0, 0x0c]); // Answer name points to the question.
         response.extend_from_slice(kind_class);
-        response.extend_from_slice(&60u32.to_be_bytes());
+        response.extend_from_slice(&ttl.to_be_bytes());
         response.extend_from_slice(&(data.len() as u16).to_be_bytes());
         response.extend_from_slice(&data);
     }
@@ -72,7 +74,7 @@ async fn serve_tcp(mut stream: TcpStream, requests: Arc<Requests>) -> io::Result
             }
             let mut query = vec![0; length];
             stream.read_exact(&mut query).await?;
-            let response = answer(&query, false)?;
+            let response = answer(&query, false, 60, IPV4)?;
             stream.write_u16(response.len() as u16).await?;
             stream.write_all(&response).await?;
             requests.tcp_answers.fetch_add(1, Ordering::Relaxed);
@@ -87,7 +89,7 @@ async fn serve_tcp(mut stream: TcpStream, requests: Arc<Requests>) -> io::Result
 }
 
 #[tokio::test]
-async fn custom_dns_keeps_ports_and_retries_truncated_udp_over_tcp() {
+async fn custom_dns_honors_ttl_preserves_ports_and_retries_truncated_udp_over_tcp() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = tcp.local_addr().unwrap();
     assert_ne!(address.port(), 53);
@@ -100,11 +102,19 @@ async fn custom_dns_keeps_ports_and_retries_truncated_udp_over_tcp() {
         loop {
             let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
             let query = &buffer[..length];
-            let truncate = query.get(12) == Some(&12)
-                && query
-                    .get(13..25)
-                    .is_some_and(|label| label.eq_ignore_ascii_case(b"tcp-fallback"));
-            let response = answer(query, truncate).unwrap();
+            let label = &query[13..13 + usize::from(query[12])];
+            let truncate = label.eq_ignore_ascii_case(b"tcp-fallback");
+            let ttl = if label.eq_ignore_ascii_case(b"ttl-zero") {
+                0
+            } else {
+                1
+            };
+            let ipv4 = if udp_requests.address_changed.load(Ordering::Relaxed) {
+                IPV4_AFTER_TTL
+            } else {
+                IPV4
+            };
+            let response = answer(query, truncate, ttl, ipv4).unwrap();
             timeout(IO_TIMEOUT, udp.send_to(&response, peer))
                 .await
                 .unwrap()
@@ -135,12 +145,34 @@ async fn custom_dns_keeps_ports_and_retries_truncated_udp_over_tcp() {
     });
 
     // Collect results before asserting, so errors/timeouts also reset global DNS.
-    let result = timeout(Duration::from_secs(5), async {
+    let result = timeout(Duration::from_secs(8), async {
         set_custom_dns_servers(&[address.to_string()]).await?;
-        let udp = resolve_host_addresses_with_cache("udp-only.custom-dns.test.", 80).await?;
-        let cached = resolve_host_addresses_with_cache("udp-only.custom-dns.test.", 443).await?;
-        let tcp = resolve_host_addresses_with_cache("tcp-fallback.custom-dns.test.", 8443).await?;
-        Ok::<_, AnyTlsError>((udp, cached, tcp))
+        let short = "udp-only.custom-dns.test.";
+        let zero = "ttl-zero.custom-dns.test.";
+        let mut answers = Vec::new();
+        for host in [short, zero] {
+            answers.push((resolve_host_addresses_with_cache(host, 80).await?, IPV4, 80));
+        }
+        requests.address_changed.store(true, Ordering::Relaxed);
+        for (host, expected) in [(short, IPV4), (zero, IPV4_AFTER_TTL)] {
+            answers.push((
+                resolve_host_addresses_with_cache(host, 443).await?,
+                expected,
+                443,
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        answers.push((
+            resolve_host_addresses_with_cache(short, 8443).await?,
+            IPV4_AFTER_TTL,
+            8443,
+        ));
+        answers.push((
+            resolve_host_addresses_with_cache("tcp-fallback.custom-dns.test.", 8443).await?,
+            IPV4,
+            8443,
+        ));
+        Ok::<_, AnyTlsError>(answers)
     })
     .await;
     let reset = timeout(IO_TIMEOUT, set_custom_dns_servers(&[])).await;
@@ -152,13 +184,13 @@ async fn custom_dns_keeps_ports_and_retries_truncated_udp_over_tcp() {
     assert!(udp_stopped.is_cancelled(), "UDP DNS task panicked");
     assert!(tcp_stopped.is_cancelled(), "TCP DNS task panicked");
 
-    let (udp, cached, tcp) = result.expect("custom DNS lookup timed out").unwrap();
-    for (mut actual, port) in [(udp, 80), (cached, 443), (tcp, 8443)] {
+    let answers = result.expect("custom DNS lookup timed out").unwrap();
+    for (mut actual, expected, port) in answers {
         actual.sort_unstable();
         assert_eq!(
             actual,
             vec![
-                SocketAddr::from((IPV4, port)),
+                SocketAddr::from((expected, port)),
                 SocketAddr::from((IPV6, port))
             ]
         );
