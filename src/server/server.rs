@@ -1,7 +1,7 @@
 //! AnyTLS Server implementation
 
 use crate::padding::PaddingFactory;
-use crate::server::handler::{StreamHandler, TcpProxyHandler};
+use crate::server::handler::TcpProxyHandler;
 use crate::session::Session;
 use crate::session::flow_control::InboundByteBudget;
 use crate::util::{
@@ -31,6 +31,7 @@ struct ConnectionContext {
     password_hash: [u8; 32],
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
+    udp_init_timeout: Duration,
     server_settings: Option<StringMap>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -45,6 +46,7 @@ pub struct Server {
     tls_config: Arc<RwLock<Arc<TlsAcceptor>>>,
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
+    udp_init_timeout: Duration,
     server_settings: Option<StringMap>,
     connection_limit: Arc<Semaphore>,
     handshake_timeout: Duration,
@@ -61,20 +63,12 @@ impl Server {
         padding: Arc<PaddingFactory>,
         server_settings: Option<StringMap>,
     ) -> Self {
-        let password_hash = hash_password(password);
-
-        Self {
-            password_hash,
-            tls_config: Arc::new(RwLock::new(tls_config)),
+        Self::new_with_reloadable_tls(
+            password,
+            Arc::new(RwLock::new(tls_config)),
             padding,
-            on_new_stream: None,
             server_settings,
-            connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
-            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
-            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
-            stream_limit: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
-            inbound_bytes: Arc::new(InboundByteBudget::default()),
-        }
+        )
     }
 
     /// Create a new server with reloadable TLS config
@@ -91,6 +85,7 @@ impl Server {
             tls_config,
             padding,
             on_new_stream: None,
+            udp_init_timeout: Duration::ZERO,
             server_settings,
             connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -98,6 +93,13 @@ impl Server {
             stream_limit: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
             inbound_bytes: Arc::new(InboundByteBudget::default()),
         }
+    }
+
+    /// Limit how long the built-in proxy waits for the first UoT v2 request byte.
+    /// Zero (the default) allows clients to defer the request until their first datagram.
+    pub fn with_udp_init_timeout(mut self, timeout: Duration) -> Self {
+        self.udp_init_timeout = timeout;
+        self
     }
 
     /// Set callback for new streams
@@ -214,6 +216,7 @@ impl Server {
                         password_hash: self.password_hash,
                         padding: Arc::clone(&self.padding),
                         on_new_stream: self.on_new_stream.clone(),
+                        udp_init_timeout: self.udp_init_timeout,
                         server_settings: self.server_settings.clone(),
                         handshake_timeout: self.handshake_timeout,
                         shutdown: shutdown_rx.clone(),
@@ -286,6 +289,7 @@ async fn handle_connection(
         password_hash,
         padding,
         on_new_stream,
+        udp_init_timeout,
         server_settings,
         handshake_timeout,
         mut shutdown,
@@ -367,7 +371,7 @@ async fn handle_connection(
         session_id
     );
 
-    run_session(session, stream_callback_rx, on_new_stream).await
+    run_session(session, stream_callback_rx, on_new_stream, udp_init_timeout).await
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -383,6 +387,7 @@ async fn run_session(
     session: Arc<Session>,
     stream_callback_rx: mpsc::UnboundedReceiver<Arc<crate::session::Stream>>,
     callback: Option<StreamCallback>,
+    udp_init_timeout: Duration,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let receiver = session.clone();
@@ -393,6 +398,7 @@ async fn run_session(
         session.clone(),
         stream_callback_rx,
         callback,
+        udp_init_timeout,
     ));
 
     let result = tokio::select! {
@@ -424,6 +430,7 @@ async fn run_stream_handlers(
     session: Arc<Session>,
     mut streams: mpsc::UnboundedReceiver<Arc<crate::session::Stream>>,
     callback: Option<StreamCallback>,
+    udp_init_timeout: Duration,
 ) -> Result<()> {
     let mut handlers = JoinSet::new();
     loop {
@@ -465,7 +472,10 @@ async fn run_stream_handlers(
                     } else {
                         let _admission_lease = admission_lease;
                         let handler_stream = stream.clone();
-                        if let Err(error) = TcpProxyHandler::new().handle_stream(stream, session).await {
+                        if let Err(error) = TcpProxyHandler::new()
+                            .handle_stream_with_udp_timeout(stream, session, udp_init_timeout)
+                            .await
+                        {
                             tracing::debug!("[Proxy] Handler ended: {}", error);
                         }
                         if handler_stream.has_peer_fin() {
@@ -519,6 +529,7 @@ mod tests {
                 password_hash: hash_password("test-password"),
                 padding: PaddingFactory::default(),
                 on_new_stream: None,
+                udp_init_timeout: Duration::ZERO,
                 server_settings: None,
                 handshake_timeout,
                 shutdown,
@@ -717,6 +728,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn udp_init_timeout_sends_fin_and_frees_the_only_slot_for_another_stream() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_udp_init_timeout(Duration::from_millis(100))
+        .with_stream_limits(1, 1)
+        .unwrap();
+        let running = RunningServer::start(server, client_config).await;
+        let mut client = running.connect().await;
+        client.settings().await;
+
+        // Both streams stop after the outer SOCKS address, before the UoT mode.
+        let address = Bytes::from_static(b"\x03\x17sp.v2.udp-over-tcp.arpa\0\0");
+        for id in [1, 2] {
+            client.send(Frame::control(Command::Syn, id)).await;
+            client.send(Frame::data(id, address.clone())).await;
+            assert!(client.frame_for(Command::SynAck, id).await.data.is_empty());
+            client.frame_for(Command::Fin, id).await;
+        }
+        running.stop().await;
+    }
+
     #[test]
     fn handshake_admission_is_bounded_and_released() {
         let slots = Arc::new(Semaphore::new(1));
@@ -797,7 +835,7 @@ mod tests {
         session.set_stream_callback(tx);
         let session = Arc::new(session);
         let weak = Arc::downgrade(&session);
-        let handler = tokio::spawn(run_session(session, rx, None));
+        let handler = tokio::spawn(run_session(session, rx, None, Duration::ZERO));
         peer.shutdown().await.unwrap();
         timeout(TEST_DEADLINE, handler)
             .await

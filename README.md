@@ -140,6 +140,7 @@ anytls-rs/
 | `-l, --listen <ADDR>` | 监听地址（默认 `0.0.0.0:8443`） |
 | `-p, --password <PASSWORD>` / `--password-file <FILE>` | 选择一种方式提供非空共享密码 |
 | `--drain-timeout <SECS>` | 停止接入后等待现有流的期限，默认 30 秒，0 表示立即退出 |
+| `--udp-init-timeout <SECS>` | 等待 UoT v2 请求头首字节的秒数，默认 0 表示不限制 |
 | `--max-streams-per-session <COUNT>` / `--max-streams <COUNT>` | 每个 TLS 会话及整个服务的并发代理流上限，默认分别为 16 和 256 |
 | `--cert <FILE>` / `--key <FILE>` | PEM 证书与私钥（可选，未指定则自动生成） |
 | `--watch-cert` | 启用证书文件监听，自动热重载 |
@@ -151,6 +152,8 @@ anytls-rs/
 | `-M, --min-idle-session <COUNT>` | 推荐保持的空闲会话数 |
 | `-V, --version` | 显示版本信息 |
 | `-h, --help` | 显示帮助信息 |
+
+部分客户端会在首个 UDP 数据报到达时才发送请求头。等待期间会占用一个流名额。若希望限制等待时间，可以设置 `--udp-init-timeout`，超时后客户端需要重新建流。收到首字节后，服务端会给剩余请求头 15 秒，分片不会延长期限。该选项不限制已初始化的关联或 UoT v1。
 
 **信号处理**（Unix/Linux/macOS）：
 

@@ -139,6 +139,7 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | `-l, --listen <ADDR>` | Listen address (default `0.0.0.0:8443`) |
 | `-p, --password <PASSWORD>` / `--password-file <FILE>` | Supply a nonempty shared password from one source |
 | `--drain-timeout <SECS>` | Grace period for existing streams on shutdown (default 30 seconds, 0 exits immediately) |
+| `--udp-init-timeout <SECS>` | Wait for the first byte of a UoT v2 request header (default 0, unlimited) |
 | `--max-streams-per-session <COUNT>` / `--max-streams <COUNT>` | Concurrent proxy streams per TLS session and across the server (defaults 16 and 256) |
 | `--cert <FILE>` / `--key <FILE>` | PEM certificate/private key (optional, auto-generate if not specified) |
 | `--watch-cert` | Enable certificate file watching for automatic hot-reload |
@@ -150,6 +151,8 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | `-M, --min-idle-session <COUNT>` | Hint for minimum warm idle sessions |
 | `-V, --version` | Show version information |
 | `-h, --help` | Show help message |
+
+Some clients send the header with their first UDP datagram. The stream occupies a slot while it waits. Set `--udp-init-timeout` to bound that wait. Clients must open a new stream if the timer expires. Once the first byte arrives, clients have 15 seconds to complete the header across all fragments. Established associations and UoT v1 are unaffected.
 
 **Signal Handling** (Unix/Linux/macOS):
 

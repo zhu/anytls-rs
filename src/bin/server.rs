@@ -46,6 +46,7 @@ async fn run() -> Result<()> {
     let mut max_streams_per_session = DEFAULT_MAX_STREAMS_PER_SESSION;
     let mut max_streams = DEFAULT_MAX_STREAMS;
     let mut handshake_timeout_secs = 15;
+    let mut udp_init_timeout_secs: u64 = 0;
     let mut drain_timeout_secs: u64 = 30;
 
     while let Some(arg) = args.next() {
@@ -138,12 +139,17 @@ async fn run() -> Result<()> {
                     max_streams_per_session = count;
                 }
             }
-            "--drain-timeout" => {
-                drain_timeout_secs = args
+            "--drain-timeout" | "--udp-init-timeout" => {
+                let seconds = args
                     .next()
-                    .context("Expected seconds after --drain-timeout")?
+                    .with_context(|| format!("Expected seconds after {arg}"))?
                     .parse()
-                    .context("--drain-timeout expects a non-negative integer")?;
+                    .with_context(|| format!("{arg} expects a non-negative integer"))?;
+                if arg == "--drain-timeout" {
+                    drain_timeout_secs = seconds;
+                } else {
+                    udp_init_timeout_secs = seconds;
+                }
             }
             "--dns" => {
                 let value = args.next().context("Expected DNS server after --dns")?;
@@ -181,6 +187,9 @@ async fn run() -> Result<()> {
                 );
                 println!(
                     "      --handshake-timeout SECS  Combined TLS/auth deadline (default: 15)"
+                );
+                println!(
+                    "      --udp-init-timeout SECS  Wait for the first UoT v2 header byte (default: 0, unlimited)"
                 );
                 println!(
                     "      --drain-timeout SECS    Shutdown grace period (default: 30, 0 exits immediately)"
@@ -311,6 +320,7 @@ async fn run() -> Result<()> {
     let server =
         Server::new_with_reloadable_tls(&password, tls_acceptor_ref, padding, server_settings)
             .with_connection_limits(max_connections, Duration::from_secs(handshake_timeout_secs))?
+            .with_udp_init_timeout(Duration::from_secs(udp_init_timeout_secs))
             .with_stream_limits(max_streams_per_session, max_streams)?;
 
     if let Some(ref reloader) = cert_reloader {

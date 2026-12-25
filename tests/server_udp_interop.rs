@@ -129,6 +129,42 @@ async fn ipv6_socket() -> Option<UdpSocket> {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn v2_allows_a_lazy_first_write_and_idle_established_association() {
+    let mut proxy = Proxy::new(true);
+    assert!(
+        timeout(Duration::from_secs(60), &mut proxy.task)
+            .await
+            .is_err()
+    );
+    let mut request = vec![0];
+    request.extend(ip_address("127.0.0.1:53".parse().unwrap(), true));
+    proxy.send(&request, 1).await;
+    assert!(
+        timeout(Duration::from_secs(60), &mut proxy.task)
+            .await
+            .is_err()
+    );
+    proxy.finish().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn v2_partial_header_has_one_deadline_across_fragments() {
+    let mut proxy = Proxy::new(true);
+    proxy.send(&[1], 1).await;
+    assert!(
+        timeout(Duration::from_secs(8), &mut proxy.task)
+            .await
+            .is_err()
+    );
+    proxy.send(&[1], 1).await;
+    let result = timeout(Duration::from_secs(8), &mut proxy.task)
+        .await
+        .expect("a second fragment must not restart the 15-second header timeout")
+        .unwrap();
+    assert!(matches!(result, Err(AnyTlsError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+}
+
 #[tokio::test]
 async fn connected_v2_accepts_fragmented_domain_request_and_empty_datagrams() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();

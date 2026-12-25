@@ -16,21 +16,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, OnceCell};
+use tokio::time::{Duration, timeout};
 use tracing::{Instrument, field, info_span};
 
 const MAX_UDP_PACKET_SIZE: usize = u16::MAX as usize;
 
+const INITIAL_REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Handle a version 2 stream addressed to `sp.v2.udp-over-tcp.arpa`.
 pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
-    proxy(stream, true).await
+    proxy(stream, true, Duration::ZERO).await
+}
+
+pub(super) async fn handle_udp_over_tcp_with_timeout(
+    stream: Arc<Stream>,
+    first_byte_timeout: Duration,
+) -> Result<()> {
+    proxy(stream, true, first_byte_timeout).await
 }
 
 /// Handle a legacy version 1 stream addressed to `sp.udp-over-tcp.arpa`.
 pub async fn handle_udp_over_tcp_v1(stream: Arc<Stream>) -> Result<()> {
-    proxy(stream, false).await
+    proxy(stream, false, Duration::ZERO).await
 }
 
-async fn proxy(stream: Arc<Stream>, version_two: bool) -> Result<()> {
+async fn proxy(stream: Arc<Stream>, version_two: bool, first_byte_timeout: Duration) -> Result<()> {
     let span = info_span!(
         "anytls.udp.proxy",
         stream_id = stream.id(),
@@ -45,7 +55,7 @@ async fn proxy(stream: Arc<Stream>, version_two: bool) -> Result<()> {
     let result = async {
         let targets = if version_two {
             let mut reader = stream.reader().lock().await;
-            read_initial_request(&mut reader).await?
+            read_initial_request(&mut reader, first_byte_timeout).await?
         } else {
             None
         };
@@ -225,15 +235,38 @@ impl Destination {
 
 /// `None` denotes unconnected mode. Its initial destination is a hint, not the
 /// destination of every packet, and must not cause a DNS lookup or UDP connect.
-async fn read_initial_request(reader: &mut StreamReader) -> Result<Option<Vec<SocketAddr>>> {
-    let mode = read_byte(reader).await?;
+async fn read_initial_request(
+    reader: &mut StreamReader,
+    first_byte_timeout: Duration,
+) -> Result<Option<Vec<SocketAddr>>> {
+    let mode = if first_byte_timeout.is_zero() {
+        read_byte(reader).await?
+    } else {
+        timeout(first_byte_timeout, read_byte(reader))
+            .await
+            .map_err(|_| {
+                AnyTlsError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "UDP initial request first byte timed out",
+                ))
+            })??
+    };
     if mode > 1 {
         return Err(AnyTlsError::Protocol(format!(
             "Invalid UDP-over-TCP isConnect value: {mode}"
         )));
     }
-    let family = read_byte(reader).await?;
-    let destination = read_destination(reader, family, true).await?;
+    let destination = timeout(INITIAL_REQUEST_HEADER_TIMEOUT, async {
+        let family = read_byte(reader).await?;
+        read_destination(reader, family, true).await
+    })
+    .await
+    .map_err(|_| {
+        AnyTlsError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "UDP initial request header timed out",
+        ))
+    })??;
     if mode == 1 {
         Ok(Some(destination.resolve().await?))
     } else {
@@ -401,6 +434,28 @@ fn encode_udp_packet(payload: &[u8], source: Option<SocketAddr>) -> Result<Bytes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_first_byte_timeout_returns_timed_out_io_error() {
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut reader = StreamReader::new(1, receiver);
+        let started_at = tokio::time::Instant::now();
+        let error = timeout(
+            Duration::from_secs(3),
+            read_initial_request(&mut reader, Duration::from_secs(2)),
+        )
+        .await
+        .expect("first-byte timeout should finish within the test bound")
+        .unwrap_err();
+        assert_eq!(
+            tokio::time::Instant::now() - started_at,
+            Duration::from_secs(2)
+        );
+        assert!(matches!(
+            error,
+            AnyTlsError::Io(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
 
     #[test]
     fn encode_empty_packet() {

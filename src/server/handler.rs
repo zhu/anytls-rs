@@ -39,6 +39,18 @@ impl TcpProxyHandler {
     pub fn new() -> Self {
         Self {}
     }
+
+    pub(super) async fn handle_stream_with_udp_timeout(
+        &self,
+        stream: Arc<Stream>,
+        session: Arc<Session>,
+        udp_init_timeout: Duration,
+    ) -> Result<()> {
+        // FIN is queued behind all successfully queued data, including when
+        // the handler is cancelled. Remote FIN/session close suppresses it.
+        let _close = CloseStreamOnDrop(stream.clone());
+        handle_proxy_stream(stream, session, udp_init_timeout).await
+    }
 }
 
 impl StreamHandler for TcpProxyHandler {
@@ -47,12 +59,7 @@ impl StreamHandler for TcpProxyHandler {
         stream: Arc<Stream>,
         session: Arc<crate::session::Session>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            // FIN is queued behind all successfully queued data, including when
-            // the handler is cancelled. Remote FIN/session close suppresses it.
-            let _close = CloseStreamOnDrop(stream.clone());
-            handle_proxy_stream(stream, session).await
-        })
+        Box::pin(self.handle_stream_with_udp_timeout(stream, session, Duration::ZERO))
     }
 }
 
@@ -80,7 +87,11 @@ fn uot_version(host: &str) -> Option<UotVersion> {
     }
 }
 
-async fn handle_proxy_stream(stream: Arc<Stream>, session: Arc<Session>) -> Result<()> {
+async fn handle_proxy_stream(
+    stream: Arc<Stream>,
+    session: Arc<Session>,
+    udp_init_timeout: Duration,
+) -> Result<()> {
     let stream_id = stream.id();
     let peer_version = session.peer_version();
     let mut acknowledged = false;
@@ -101,7 +112,10 @@ async fn handle_proxy_stream(stream: Arc<Stream>, session: Arc<Session>) -> Resu
             run_stream_operation(&stream, &session, &mut close_deadline, async {
                 match version {
                     UotVersion::Legacy => crate::server::udp_proxy::handle_udp_over_tcp_v1(stream.clone()).await,
-                    UotVersion::V2 => crate::server::udp_proxy::handle_udp_over_tcp(stream.clone()).await,
+                    UotVersion::V2 => crate::server::udp_proxy::handle_udp_over_tcp_with_timeout(
+                        stream.clone(),
+                        udp_init_timeout,
+                    ).await,
                 }
             }).await
         } else {
