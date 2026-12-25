@@ -1,11 +1,15 @@
 //! AnyTLS Server binary
 
+#[cfg(unix)]
+mod metrics;
+
 use anyhow::{Context, Result};
 use anytls_rs::padding::PaddingFactory;
 use anytls_rs::server::{DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_SESSION, Server};
 use anytls_rs::util::{
     CertReloader, CertReloaderConfig, StringMap, create_server_config, set_custom_dns_servers,
 };
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +22,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_NAME: &str = "anytls-server";
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("metric") {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(metrics::query(std::env::args().skip(2)));
+    }
+
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run());
     // A cancelled system DNS lookup may still be running in the blocking pool.
@@ -47,6 +59,8 @@ async fn run() -> Result<()> {
     let mut max_streams = DEFAULT_MAX_STREAMS;
     let mut handshake_timeout_secs = 15;
     let mut udp_init_timeout_secs: u64 = 0;
+    #[cfg(unix)]
+    let mut metrics_socket = None;
     let mut observe_uot_pressure = false;
     let mut drain_timeout_secs: u64 = 30;
 
@@ -111,6 +125,13 @@ async fn run() -> Result<()> {
             "--show-cert-info" => {
                 show_cert_info = true;
             }
+            #[cfg(unix)]
+            "--metrics-socket" => {
+                metrics_socket = Some(PathBuf::from(
+                    args.next()
+                        .context("Expected path after --metrics-socket")?,
+                ));
+            }
             "--observe-uot-pressure" => {
                 observe_uot_pressure = true;
             }
@@ -165,6 +186,10 @@ async fn run() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!("Usage: anytls-server [OPTIONS]");
+                #[cfg(unix)]
+                println!(
+                    "       anytls-server metric [uot] [--socket PATH] [--format text|prometheus]"
+                );
                 println!();
                 println!("Options:");
                 println!("  -l, --listen ADDRESS      Listen address (default: 0.0.0.0:8443)");
@@ -195,8 +220,12 @@ async fn run() -> Result<()> {
                 println!(
                     "      --udp-init-timeout SECS  Wait for the first UoT v2 header byte (default: 0, unlimited)"
                 );
+                #[cfg(unix)]
                 println!(
-                    "      --observe-uot-pressure  Report stream admission pressure (default: disabled)"
+                    "      --metrics-socket PATH  Serve read-only metrics in a private directory (default: disabled)"
+                );
+                println!(
+                    "      --observe-uot-pressure  Sample idle UoT streams under pressure (default: disabled)"
                 );
                 println!(
                     "      --drain-timeout SECS    Shutdown grace period (default: 30, 0 exits immediately)"
@@ -240,6 +269,10 @@ async fn run() -> Result<()> {
 
     // Initialize tracing with configured log level
     tracing_subscriber::fmt()
+        .with_ansi(
+            std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+        )
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&log_level)),
@@ -406,10 +439,17 @@ async fn run() -> Result<()> {
             result.with_context(|| format!("Failed to listen on {listen_addr}"))?
         }
     };
-    server
-        .serve_until(listener, shutdown, Duration::from_secs(drain_timeout_secs))
-        .await
-        .context("Failed to start server")?;
+    let serving = server.serve_until(listener, shutdown, Duration::from_secs(drain_timeout_secs));
+    #[cfg(unix)]
+    if let Some(path) = metrics_socket {
+        let socket = metrics::MetricsSocket::bind(path)?;
+        return tokio::select! {
+            biased;
+            result = serving => result.context("Failed to start server"),
+            never = socket.serve(&server) => never,
+        };
+    }
+    serving.await.context("Failed to start server")?;
 
     Ok(())
 }

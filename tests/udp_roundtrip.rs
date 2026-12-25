@@ -73,6 +73,12 @@ async fn test_udp_over_tcp_roundtrip() -> Result<()> {
         );
     }
 
+    let metrics = server.metrics();
+    let payload_bytes = datagrams.iter().map(|data| data.len() as u64).sum::<u64>();
+    assert_eq!(metrics["uot_upload_bytes_total"], payload_bytes);
+    assert_eq!(metrics["uot_download_bytes_total"], payload_bytes);
+    assert_eq!(metrics["uot_initializing"], 0);
+
     // Cleanup
     drop(app_socket);
     drop(client);
@@ -160,8 +166,11 @@ async fn test_udp_over_tcp_legacy_v1_roundtrip() -> Result<()> {
     let config = new_test_config()?;
     let server = create_test_server(&config).await?;
     let server_addr = config.server_addr.clone();
-    let server_task = tokio::spawn(async move {
-        let _ = server.listen(&server_addr).await;
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.listen(&server_addr).await;
+        }
     });
     sleep(Duration::from_millis(300)).await;
 
@@ -199,6 +208,9 @@ async fn test_udp_over_tcp_legacy_v1_roundtrip() -> Result<()> {
     assert_eq!(response[0], 0x00);
     assert_eq!(u16::from_be_bytes([response[7], response[8]]), 4);
     assert_eq!(&response[9..], b"v1!!");
+    let metrics = server.metrics();
+    assert_eq!(metrics["uot_upload_bytes_total"], 4);
+    assert_eq!(metrics["uot_download_bytes_total"], 4);
 
     server_task.abort();
     echo_task.abort();

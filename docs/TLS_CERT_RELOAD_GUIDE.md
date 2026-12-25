@@ -84,6 +84,8 @@ sudo systemctl enable --now anytls-server.service
 sudo systemctl status anytls-server.service
 ```
 
+示例通过 systemd 创建私有运行目录。启动后可用 `sudo -u anytls /opt/anytls/anytls-server metric` 检查占用，参见[本地指标及旧版配置迁移](LOGGING_GUIDE.md#本地指标)。
+
 修改 `server.env` 或密码后重启服务。修改 unit 后先运行 `sudo systemctl daemon-reload` 再重启。
 
 停机时服务先停止接入，再排空已有流。示例 unit 的 `TimeoutStopSec=40s` 高于服务端默认 30 秒的 `--drain-timeout`。如修改服务端排空时间，要一并调整 systemd 停止期限。

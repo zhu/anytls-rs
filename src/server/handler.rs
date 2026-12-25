@@ -1,6 +1,7 @@
 //! Server connection handlers
 
 use crate::protocol::{Command, Frame};
+use crate::session::server_metrics::Traffic;
 use crate::session::{Session, Stream};
 use crate::util::{AnyTlsError, Result, configure_tcp_stream, resolve_host_addresses_with_cache};
 use bytes::Bytes;
@@ -104,7 +105,8 @@ async fn handle_proxy_stream(
         }).await?;
         tracing::info!(stream_id, host = %destination.addr, port = destination.port, "Proxy destination");
         let version = uot_version(&destination.addr);
-        let _active = session.uot_observer().map(|observer| observer.active_proxy(version.is_some()));
+        let metrics = session.metrics();
+        let _active = metrics.map(|metrics| metrics.pressure.active_proxy(version.is_some()));
         if let Some(version) = version {
             if peer_version >= 2 && !stream.is_closed() {
                 finish_control_frame(&stream, &session, &mut close_deadline,
@@ -113,7 +115,10 @@ async fn handle_proxy_stream(
             acknowledged = true;
             run_stream_operation(&stream, &session, &mut close_deadline, async {
                 match version {
-                    UotVersion::Legacy => crate::server::udp_proxy::handle_udp_over_tcp_v1(stream.clone()).await,
+                    UotVersion::Legacy => crate::server::udp_proxy::handle_udp_over_tcp_v1_with_session(
+                        stream.clone(),
+                        &session,
+                    ).await,
                     UotVersion::V2 => crate::server::udp_proxy::handle_udp_over_tcp_with_timeout(
                         stream.clone(),
                         udp_init_timeout,
@@ -137,7 +142,12 @@ async fn handle_proxy_stream(
             }
             acknowledged = true;
             run_stream_operation(&stream, &session, &mut close_deadline,
-                proxy_tcp_connection_data_forwarding(stream.clone(), outbound, destination)).await
+                proxy_tcp_connection_data_forwarding(
+                    stream.clone(),
+                    outbound,
+                    destination,
+                    metrics.map(|metrics| &metrics.tcp),
+                )).await
         }
     }.await;
 
@@ -405,6 +415,7 @@ async fn proxy_tcp_connection_data_forwarding(
     stream: Arc<Stream>,
     outbound: TcpStream,
     destination: SocksAddr,
+    traffic: Option<&Traffic>,
 ) -> Result<()> {
     let (mut outbound_read, mut outbound_write) = outbound.into_split();
     let mut bytes_to_outbound = 0u64;
@@ -430,6 +441,9 @@ async fn proxy_tcp_connection_data_forwarding(
                         .into());
                     }
                     stream.acknowledge_input_delivery(amount);
+                    if let Some(traffic) = traffic {
+                        traffic.upload(amount);
+                    }
                     written += amount;
                 }
                 bytes_to_outbound += n as u64;
@@ -446,6 +460,9 @@ async fn proxy_tcp_connection_data_forwarding(
                     .send_data(Bytes::copy_from_slice(&buffer[..n]))
                     .await
                     .map_err(|_| AnyTlsError::SessionClosed)?;
+                if let Some(traffic) = traffic {
+                    traffic.download(n);
+                }
                 bytes_to_client += n as u64;
             }
         };

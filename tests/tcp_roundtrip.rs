@@ -104,9 +104,8 @@ async fn test_tcp_roundtrip_via_socks5() -> Result<()> {
     );
 
     // Send HTTP request
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await?;
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(request).await?;
 
     // Collect HTTP response
     let mut buf = Vec::new();
@@ -141,6 +140,9 @@ async fn test_tcp_roundtrip_via_socks5() -> Result<()> {
         "Expected body content missing: {}",
         response
     );
+    let metrics = server.metrics();
+    assert_eq!(metrics["tcp_upload_bytes_total"], request.len() as u64);
+    assert_eq!(metrics["tcp_download_bytes_total"], buf.len() as u64);
     let _ = stream.shutdown().await;
 
     // Cleanup

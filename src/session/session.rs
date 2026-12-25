@@ -5,6 +5,7 @@ use crate::protocol::{Command, Frame, FrameCodec, MAX_FRAME_PAYLOAD_SIZE};
 use crate::session::flow_control::{
     EnqueueResult, InboundByteBudget, InboundFlow, ServerFlowRegistry, StreamAdmission,
 };
+use crate::session::server_metrics::{AdmissionLimit, ServerMetrics};
 use crate::session::uot_observer::UotObserver;
 use crate::session::{STREAM_CHANNEL_CAPACITY, Stream};
 use crate::util::{AnyTlsError, Result, StringMap};
@@ -58,10 +59,10 @@ enum StreamReceiver {
 struct ServerStreamLimits {
     per_session: Arc<Semaphore>,
     capacity: u32,
-    total: Arc<Semaphore>,
+    total: Arc<AdmissionLimit>,
     inbound_bytes: Arc<InboundByteBudget>,
     flows: Arc<ServerFlowRegistry>,
-    uot_observer: Option<Arc<UotObserver>>,
+    metrics: Arc<ServerMetrics>,
 }
 
 pub struct Session {
@@ -245,9 +246,9 @@ impl Session {
         writer: W,
         padding: Arc<PaddingFactory>,
         max_streams_per_session: usize,
-        total_streams: Arc<Semaphore>,
+        total_streams: Arc<AdmissionLimit>,
         inbound_bytes: Arc<InboundByteBudget>,
-        uot_observer: Option<Arc<UotObserver>>,
+        metrics: Arc<ServerMetrics>,
     ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -264,7 +265,7 @@ impl Session {
                 total: total_streams,
                 inbound_bytes,
                 flows: ServerFlowRegistry::new(),
-                uot_observer,
+                metrics,
             }),
         )
     }
@@ -335,10 +336,16 @@ impl Session {
         self.shutdown.clone()
     }
 
-    pub(crate) fn uot_observer(&self) -> Option<&Arc<UotObserver>> {
+    pub(crate) fn metrics(&self) -> Option<&ServerMetrics> {
         self.server_stream_limits
             .as_ref()
-            .and_then(|limits| limits.uot_observer.as_ref())
+            .map(|limits| limits.metrics.as_ref())
+    }
+
+    pub(crate) fn uot_observer(&self) -> Option<&UotObserver> {
+        self.metrics()
+            .filter(|metrics| metrics.detailed())
+            .map(|metrics| &metrics.pressure)
     }
 
     pub(crate) async fn wait_for_shutdown_and_drain(&self) {
@@ -803,8 +810,8 @@ impl Session {
                         // cannot race past a SYN that has already been admitted.
                         let shutdown = self.shutdown.borrow();
                         if *shutdown {
-                            if let Some(observer) = self.uot_observer() {
-                                observer.reject_shutdown();
+                            if let Some(metrics) = self.metrics() {
+                                metrics.pressure.reject_shutdown();
                             }
                             self.reject_stream_during_shutdown(stream_id);
                             return Ok(());
@@ -813,17 +820,16 @@ impl Session {
                             Some(limits) => {
                                 let admission = match StreamAdmission::acquire(
                                     &limits.per_session,
-                                    &limits.total,
+                                    &limits.total.permits,
                                 ) {
                                     Ok(admission) => admission,
                                     Err(reason) => {
-                                        if let Some(observer) = &limits.uot_observer {
-                                            observer.reject(reason);
-                                        }
+                                        limits.metrics.pressure.reject(reason);
                                         self.reject_stream_limit(stream_id);
                                         return Ok(());
                                     }
                                 };
+                                limits.total.admitted();
                                 Some((limits, admission))
                             }
                             None => None,
@@ -1911,9 +1917,9 @@ mod tests {
             tokio::io::sink(),
             create_test_padding(),
             1,
-            Arc::new(Semaphore::new(1)),
+            Arc::new(AdmissionLimit::new(1)),
             Arc::new(InboundByteBudget::default()),
-            None,
+            Arc::new(ServerMetrics::default()),
         );
         let (shutdown_tx, shutdown) = watch::channel(false);
         session.set_shutdown_receiver(shutdown);
@@ -1938,9 +1944,9 @@ mod tests {
             writer,
             create_test_padding(),
             2,
-            Arc::new(Semaphore::new(2)),
+            Arc::new(AdmissionLimit::new(2)),
             Arc::new(InboundByteBudget::default()),
-            None,
+            Arc::new(ServerMetrics::default()),
         );
         session
             .handle_frame(Frame::with_data(

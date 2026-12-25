@@ -128,24 +128,32 @@ AnyTLS FIN 表示整个流关闭，不提供 TCP 半关闭语义。收到流级 
 
 ### UoT 压力观测
 
-在原启动命令中加 `--observe-uot-pressure`，或在构造 Server 时调用 `with_uot_pressure_observation(true)`。默认关闭。启用后每秒检查一次，约每分钟以及监听器排空结束时输出 INFO 汇总，可筛选 `component="uot_pressure"`。日志过滤需允许 INFO。多个监听器共用一个 Server 时共享计数。移除参数重启即可停用。观测不会发送 FIN、改动额度或延长空闲流寿命。
-
-先查看相邻两次汇总的计数增量。计数随 Server 重新创建而清零，快照字段不用求差。
+服务端默认在内存中统计，库调用者用 `Server::metrics()` 读取。Unix 部署见[本地查询与日志](LOGGING_GUIDE.md#本地指标)。`metric` 显示全部指标，`metric uot` 只显示 `uot_` 开头的指标。Prometheus 文本统一加 `anytls_` 前缀。多个监听器共用同一个 Server 时共享计数，每个监听器完成停机时会各写一次汇总。重启后计数清零。
 
 | 字段 | 含义 |
 | --- | --- |
-| `session_rejected`、`global_rejected`、`shutdown_rejected` | 会话满、全局满、停机拒绝的 SYN 累计次数。先检查停机，再申请会话和全局许可，按首个失败原因计数。拒绝时尚不知道请求的协议 |
-| `available`、`tcp_active`、`uot_active` | 当前可用全局许可、内置处理器已识别且尚未退出的 TCP 和 UoT 数。UoT 包括等待初始化的流。不含尚未识别的请求、自定义回调及处理器退出后仍占名额的终止帧 |
-| `tcp_at_last_global_reject`、`uot_at_last_global_reject` | 最近一次全局拒绝时上述两类活跃数的近似快照。没有全局拒绝时均为零 |
-| `last_scan_candidates`、`last_scan_replied_idle` | 最近一轮选择前的无回复候选数，以及上行同样少、收到过 1 至 3 个回包且双向静默至少 120 秒的对照流数 |
-| `pressure_ticks`、`pressure_with_candidates`、`peak_pressure_candidates` | 连续两个整秒窗口都有全局拒绝的扫描次数、其中存在候选的次数、压力轮中单轮候选数峰值 |
-| `proposed`、`selected`、`stale` | 累计建议数、复核通过的唯一样本数、复核失效数 |
-| `up_5s`、`down_5s` 等 | 从选中起 5、30、60、300 秒内再次活动的累计样本数。只按首次活动方向统计，分别为新输入（含分片和因字节预算不足被拒的输入）和 UDP 回包。时间桶包含较短桶，不要相加 |
-| `quiet_300s`、`censored`、`pending` | 观察超过 300 秒仍静默、窗口结束前流已终止、仍在观察的样本数。提前结束和仍在观察均不能算作未复用 |
+| `connections_active`、`streams_active` | 当前占用的连接和流许可。连接从取得许可开始计算，包含 TLS 握手和认证。流从 SYN 准入到许可真正释放，包含排队和终止帧。对应的 `_total` 为累计准入量，`_peak` 为准入时观察到的峰值 |
+| `streams_available`、`max_streams`、`max_streams_per_session` | 剩余全局流额度、全局上限和单会话上限 |
+| `session_rejected_total`、`global_rejected_total`、`shutdown_rejected_total` | 会话满、全局满、停机拒绝的 SYN 累计次数。先检查停机，再申请会话和全局许可，按首个失败原因计数。此时尚不知道请求的协议。对应 `_60s` 统计当前秒和前 59 个完整秒 |
+| `pressure_active`、`pressure_events_total`、`pressure_duration_seconds` | 当前是否处于全局压力、进入次数和累计持续秒数。连续两个完整秒有全局拒绝时进入，连续五个完整秒无全局拒绝时恢复 |
+| `tcp_active`、`uot_active`、`uot_initializing` | 内置处理器已识别且尚未退出的 TCP 和 UoT 数。初始化中的 v2 流包含在 UoT 活跃数内。并发读取时各项可能略有偏差 |
+| `uot_first_byte_timeouts_total`、`uot_header_timeouts_total` | 等待 v2 首字节超时和首字节到达后其余请求头超时，均不含 DNS 超时 |
+| `tcp_upload_bytes_total`、`tcp_download_bytes_total` 及对应的 `uot_` 字段 | 内置代理上行成功写给目标、下行成功交给流的负载字节，不含协议头。UoT 包含 v1 和 v2 |
+| `tcp_at_last_global_reject`、`uot_at_last_global_reject` | 最近一次全局拒绝时的两类活跃数，没有全局拒绝时为零 |
 
-候选仅限内置 v2 connect 流。已成功发出 1 至 3 个数据报、合计不超过 4096 字节、无回复、静默至少 60 秒且没有待交付输入时才可能入样。连续两个窗口均有全局拒绝后，以本窗拒绝数和 4 中的较小值减去可用许可，按最久静默优先，每轮每会话至多一条，滚动 60 秒至多建议 32 条。一次跨窗突发也可能触发。已入样的流不会重复入样。DEBUG 级别会逐轮记录压力下的需求、可用许可、建议上限、候选及对照流数，并记录复核失效的原因。
+需要详细样本时加入 `--observe-uot-pressure`，或在构造 Server 时调用 `with_uot_pressure_observation(true)`。默认 `uot_observation_enabled=0`，跳过逐流跟踪和扫描。开启后每秒检查一次，增加下列字段。观测不会发送 FIN、改动额度或延长空闲流寿命。
 
-例如，`selected=8 up_300s=2 down_300s=2 quiet_300s=0 censored=4 pending=0` 表明至少 4 条后来有活动，另 4 条提前结束。选中量不能直接换算为能减少的拒绝数。进程异常退出可能丢失最后一次汇总后的数据。新增汇总不记录地址、载荷或凭据。详见[选择规则](https://github.com/zhu/anytls-rs/blob/main/docs/adr/0003-uot-pressure.md)及[实验与局限](https://github.com/zhu/anytls-rs/blob/main/docs/experiments/uot-pressure.md)。
+| 字段 | 含义 |
+| --- | --- |
+| `uot_last_scan_candidates`、`uot_last_scan_replied_idle` | 最近一轮选择前的无回复候选数，以及上行同样少、收到过 1 至 3 个回包且双向静默至少 120 秒的对照流数 |
+| `uot_pressure_ticks_total`、`uot_pressure_with_candidates_total`、`uot_peak_pressure_candidates` | 连续两个整秒窗口都有全局拒绝的扫描次数、其中存在候选的次数、压力轮中单轮候选数峰值 |
+| `uot_proposed_total`、`uot_selected_total`、`uot_stale_total` | 累计建议数、复核通过的唯一样本数、复核失效数 |
+| `uot_up_5s_total`、`uot_down_5s_total` 等 | 从选中起 5、30、60、300 秒内再次活动的累计样本数。只按首次活动方向统计，分别为新输入（含分片和因字节预算不足被拒的输入）和 UDP 回包。时间桶包含较短桶，不要相加 |
+| `uot_quiet_300s_total`、`uot_censored_total`、`uot_pending` | 观察满 300 秒仍静默、窗口结束前流已终止、仍在观察的样本数。提前结束和仍在观察均不能算作未复用 |
+
+候选仅限内置 v2 connect 流。已成功发出 1 至 3 个数据报、合计不超过 4096 字节、无回复、静默至少 60 秒且没有待交付输入时才可能入样。连续两个窗口均有全局拒绝后，以本窗拒绝数和 4 中的较小值减去可用许可，按最久静默优先，每轮每会话至多一条，滚动 60 秒至多建议 32 条。一次跨窗突发也可能触发。已入样的流不会重复入样。
+
+例如，选中 8 条后，300 秒内上下行各有 2 条先恢复活动，另 4 条提前结束，只能确认至少 4 条有复用。选中量不能直接换算为能减少的拒绝数。详见[选择规则](https://github.com/zhu/anytls-rs/blob/main/docs/adr/0003-uot-pressure.md)及[实验与局限](https://github.com/zhu/anytls-rs/blob/main/docs/experiments/uot-pressure.md)。
 
 ## 重现验证
 

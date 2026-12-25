@@ -1,4 +1,5 @@
 pub(crate) mod flow_control;
+pub(crate) mod server_metrics;
 #[allow(clippy::module_inception)]
 pub mod session;
 pub mod stream;

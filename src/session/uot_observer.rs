@@ -1,7 +1,7 @@
 //! Aggregate, read-only UoT pressure sampling. No authority over admission or FIN.
 
 use super::flow_control::{AdmissionFailure, InboundFlow};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -12,6 +12,7 @@ type Key = (u64, u32); // session and stream, only used in memory
 const HORIZONS: [u64; 4] = [5, 30, 60, 300];
 const WINDOW: Duration = Duration::from_secs(300);
 const MAX_PER_MINUTE: usize = 32;
+const REJECTION_BUCKETS: usize = 60;
 
 #[derive(Default)]
 pub(crate) struct UotObserver {
@@ -25,11 +26,6 @@ pub(crate) struct UotObserver {
 
 #[derive(Default, Clone, Copy)]
 struct Summary {
-    session_rejected: u64,
-    global_rejected: u64,
-    tcp_at_last_rejection: usize,
-    uot_at_last_rejection: usize,
-    shutdown_rejected: u64,
     pressure_ticks: u64,
     pressure_with_candidates: u64,
     peak_pressure_candidates: usize,
@@ -43,16 +39,41 @@ struct Summary {
 }
 
 struct Windows {
+    total: RejectCounts,
+    tcp_at_last_rejection: usize,
+    uot_at_last_rejection: usize,
     start: Instant,
-    // Two completed seconds followed by the current, incomplete second.
-    rejected: [usize; 3],
+    rejected: [RejectCounts; REJECTION_BUCKETS],
+}
+
+#[derive(Default)]
+struct Pressure {
+    started: Option<Instant>,
+    elapsed: Duration,
+    episodes: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RejectCounts {
+    session: u64,
+    global: u64,
+    shutdown: u64,
+}
+
+#[derive(Clone, Copy)]
+enum PressureTransition {
+    Started { rejected: u64 },
+    Recovered { duration_seconds: u64 },
 }
 
 impl Default for Windows {
     fn default() -> Self {
         Self {
+            total: RejectCounts::default(),
+            tcp_at_last_rejection: 0,
+            uot_at_last_rejection: 0,
             start: Instant::now(),
-            rejected: [0; 3],
+            rejected: [RejectCounts::default(); REJECTION_BUCKETS],
         }
     }
 }
@@ -60,22 +81,79 @@ impl Default for Windows {
 impl Windows {
     fn advance(&mut self, now: Instant) {
         let seconds = now.duration_since(self.start).as_secs();
-        if seconds > 0 {
-            self.start += Duration::from_secs(seconds);
-            let n = seconds.min(3) as usize;
-            self.rejected.rotate_left(n);
-            self.rejected[3 - n..].fill(0);
+        if seconds == 0 {
+            return;
         }
+        self.start += Duration::from_secs(seconds);
+        if seconds >= REJECTION_BUCKETS as u64 {
+            self.rejected.fill(RejectCounts::default());
+        } else {
+            let elapsed = seconds as usize;
+            self.rejected.rotate_left(elapsed);
+            self.rejected[REJECTION_BUCKETS - elapsed..].fill(RejectCounts::default());
+        }
+    }
+
+    fn rejected_in_window(&self) -> RejectCounts {
+        self.rejected
+            .iter()
+            .fold(RejectCounts::default(), |mut total, bucket| {
+                total.session += bucket.session;
+                total.global += bucket.global;
+                total.shutdown += bucket.shutdown;
+                total
+            })
+    }
+}
+
+impl Pressure {
+    fn duration(&self, now: Instant) -> Duration {
+        self.elapsed
+            + self.started.map_or(Duration::ZERO, |started| {
+                now.saturating_duration_since(started)
+            })
+    }
+
+    fn update(&mut self, windows: &Windows) -> (usize, Option<PressureTransition>) {
+        // The newest bucket is still open. Only the two preceding complete
+        // seconds can create demand, even when a scan is delayed.
+        let [.., previous, current, _] = &windows.rejected;
+        if previous.global > 0 && current.global > 0 {
+            let transition = self.started.is_none().then(|| {
+                self.started = Some(windows.start);
+                self.episodes += 1;
+                PressureTransition::Started {
+                    rejected: previous.global + current.global,
+                }
+            });
+            return (current.global.min(4) as usize, transition);
+        }
+        if let Some(started) = self.started
+            && windows.rejected[REJECTION_BUCKETS - 6..REJECTION_BUCKETS - 1]
+                .iter()
+                .all(|bucket| bucket.global == 0)
+        {
+            let duration = windows.start.duration_since(started);
+            self.elapsed += duration;
+            self.started = None;
+            return (
+                0,
+                Some(PressureTransition::Recovered {
+                    duration_seconds: duration.as_secs(),
+                }),
+            );
+        }
+        (0, None)
     }
 }
 
 #[derive(Default)]
 struct Scan {
     last: Option<Instant>,
-    reported: Option<Instant>,
     proposals: VecDeque<Instant>,
     candidates: usize,
     replied_idle: usize,
+    pressure: Pressure,
 }
 
 pub(crate) struct ActiveProxy<'a>(&'a AtomicUsize);
@@ -94,23 +172,27 @@ impl UotObserver {
     }
 
     pub(crate) fn reject(&self, reason: AdmissionFailure) {
+        let mut windows = self.windows.lock().unwrap();
+        windows.advance(Instant::now());
         match reason {
-            AdmissionFailure::Session => self.summary.lock().unwrap().session_rejected += 1,
+            AdmissionFailure::Session => {
+                windows.rejected[REJECTION_BUCKETS - 1].session += 1;
+                windows.total.session += 1;
+            }
             AdmissionFailure::Global => {
-                let mut windows = self.windows.lock().unwrap();
-                windows.advance(Instant::now());
-                windows.rejected[2] = (windows.rejected[2] + 1).min(4);
-                drop(windows);
-                let mut s = self.summary.lock().unwrap();
-                s.global_rejected += 1;
-                s.tcp_at_last_rejection = self.tcp.load(Ordering::Relaxed);
-                s.uot_at_last_rejection = self.uot.load(Ordering::Relaxed);
+                windows.rejected[REJECTION_BUCKETS - 1].global += 1;
+                windows.total.global += 1;
+                windows.tcp_at_last_rejection = self.tcp.load(Ordering::Relaxed);
+                windows.uot_at_last_rejection = self.uot.load(Ordering::Relaxed);
             }
         }
     }
 
     pub(crate) fn reject_shutdown(&self) {
-        self.summary.lock().unwrap().shutdown_rejected += 1;
+        let mut windows = self.windows.lock().unwrap();
+        windows.advance(Instant::now());
+        windows.rejected[REJECTION_BUCKETS - 1].shutdown += 1;
+        windows.total.shutdown += 1;
     }
 
     fn summary(&self) -> Summary {
@@ -119,8 +201,8 @@ impl UotObserver {
 
     #[cfg(test)]
     pub(crate) fn rejection_counts(&self) -> (u64, u64, u64) {
-        let s = self.summary();
-        (s.session_rejected, s.global_rejected, s.shutdown_rejected)
+        let total = self.windows.lock().unwrap().total;
+        (total.session, total.global, total.shutdown)
     }
 
     pub(crate) fn register(
@@ -144,51 +226,50 @@ impl UotObserver {
 
     // Concurrent listeners share the sweep and rate limit. Admission never takes
     // this lock. Do not hold the registry lock while inspecting individual flows.
-    pub(crate) fn tick(&self, total: &Semaphore) {
+    pub(crate) fn tick(&self, total: &Semaphore, detailed: bool) {
         let Ok(mut scan) = self.scan.try_lock() else {
             return;
         };
-        let (start, demand) = {
+        let (start, demand, transition) = {
             let mut windows = self.windows.lock().unwrap();
             windows.advance(Instant::now());
-            let [previous, current, _] = windows.rejected;
-            (windows.start, if previous > 0 { current } else { 0 })
+            let (demand, transition) = scan.pressure.update(&windows);
+            (windows.start, demand, transition)
         };
-        if scan.last == Some(start) {
-            return;
+        if detailed && scan.last != Some(start) {
+            scan.last = Some(start);
+            let now = Instant::now();
+            let flows: Vec<_> = self
+                .flows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(&key, flow)| (key, flow.clone()))
+                .collect();
+            let mut candidates = Vec::new();
+            scan.replied_idle = 0;
+            for (key, weak) in flows {
+                let Some(flow) = weak.upgrade() else { continue };
+                flow.with_uot(|slot, idle| {
+                    let Some(activity) = slot.as_mut() else {
+                        return;
+                    };
+                    activity.expire(now);
+                    if idle && activity.eligible(now) {
+                        candidates.push((activity.last, key, weak));
+                    } else if idle && activity.replied_idle(now) {
+                        scan.replied_idle += 1;
+                    }
+                });
+            }
+            scan.candidates = candidates.len();
+            if demand > 0 {
+                self.sample(&mut scan, candidates, demand, start, total);
+            }
         }
-        scan.last = Some(start);
-        let now = Instant::now();
-        let flows: Vec<_> = self
-            .flows
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&key, flow)| (key, flow.clone()))
-            .collect();
-        let mut candidates = Vec::new();
-        scan.replied_idle = 0;
-        for (key, weak) in flows {
-            let Some(flow) = weak.upgrade() else { continue };
-            flow.with_uot(|slot, idle| {
-                let Some(activity) = slot.as_mut() else {
-                    return;
-                };
-                activity.expire(now);
-                if idle && activity.eligible(now) {
-                    candidates.push((activity.last, key, weak));
-                } else if idle && activity.replied_idle(now) {
-                    scan.replied_idle += 1;
-                }
-            });
-        }
-        scan.candidates = candidates.len();
-        if demand > 0 {
-            self.sample(&mut scan, candidates, demand, start, total);
-        }
-        if now.duration_since(*scan.reported.get_or_insert(now)) >= Duration::from_secs(60) {
-            scan.reported = Some(now);
-            self.log(total, &scan);
+        drop(scan);
+        if let Some(transition) = transition {
+            Self::log_transition(transition);
         }
     }
 
@@ -215,15 +296,6 @@ impl UotObserver {
         let limit = demand
             .saturating_sub(available)
             .min(MAX_PER_MINUTE - scan.proposals.len());
-        tracing::debug!(
-            component = "uot_pressure",
-            demand,
-            available,
-            limit,
-            candidates = candidates.len(),
-            replied_idle = scan.replied_idle,
-            "UoT pressure scan"
-        );
         candidates.sort_unstable_by_key(|(time, key, _)| (*time, *key));
         let mut sessions = Vec::with_capacity(limit);
         for (last, (session, _), weak) in candidates {
@@ -262,13 +334,6 @@ impl UotObserver {
                     Ok(())
                 })
             });
-            if let Err(reason) = result {
-                tracing::debug!(
-                    component = "uot_pressure",
-                    reason,
-                    "UoT pressure sample skipped"
-                );
-            }
             let mut s = self.summary.lock().unwrap();
             s.proposed += 1;
             if result.is_ok() {
@@ -279,10 +344,10 @@ impl UotObserver {
         }
     }
 
-    pub(crate) fn report(&self, total: &Semaphore, listener: &watch::Receiver<bool>) {
+    pub(crate) fn settle(&self, listener: &watch::Receiver<bool>) {
         // A forced drain can drop inner JoinSets before their cancelled tasks
         // run destructors. Settle only this listener, without awaiting handlers.
-        let scan = self.scan.lock().unwrap();
+        let _scan = self.scan.lock().unwrap();
         let flows: Vec<_> = self.flows.lock().unwrap().values().cloned().collect();
         for flow in flows.iter().filter_map(Weak::upgrade) {
             flow.with_uot(|slot, _| {
@@ -293,43 +358,90 @@ impl UotObserver {
                 }
             });
         }
-        self.log(total, &scan);
     }
 
-    fn log(&self, total: &Semaphore, scan: &Scan) {
+    fn log_transition(transition: PressureTransition) {
+        match transition {
+            PressureTransition::Started { rejected } => tracing::warn!(
+                target: "anytls_metrics",
+                component = "stream_pressure",
+                global_rejected_2s = rejected,
+                "Stream pressure started"
+            ),
+            PressureTransition::Recovered { duration_seconds } => tracing::info!(
+                target: "anytls_metrics",
+                component = "stream_pressure",
+                pressure_active = false,
+                duration_seconds,
+                "Stream pressure recovered"
+            ),
+        }
+    }
+
+    pub(crate) fn append_metrics(&self, metrics: &mut BTreeMap<&'static str, u64>, detailed: bool) {
+        let scan = self.scan.lock().unwrap();
+        let mut windows = self.windows.lock().unwrap();
+        windows.advance(Instant::now());
+        let rejected_60s = windows.rejected_in_window();
+        let total = windows.total;
+        let tcp_at_last_rejection = windows.tcp_at_last_rejection;
+        let uot_at_last_rejection = windows.uot_at_last_rejection;
+        drop(windows);
+        let pressure_active = scan.pressure.started.is_some();
+        let pressure_duration_seconds = scan.pressure.duration(Instant::now()).as_secs();
+        let pressure_events = scan.pressure.episodes;
+        let candidates = scan.candidates;
+        let replied_idle = scan.replied_idle;
         let s = self.summary();
-        tracing::info!(
-            component = "uot_pressure",
-            mode = "observe",
-            available = total.available_permits(),
-            tcp_active = self.tcp.load(Ordering::Relaxed),
-            uot_active = self.uot.load(Ordering::Relaxed),
-            tcp_at_last_global_reject = s.tcp_at_last_rejection,
-            uot_at_last_global_reject = s.uot_at_last_rejection,
-            last_scan_candidates = scan.candidates,
-            last_scan_replied_idle = scan.replied_idle,
-            session_rejected = s.session_rejected,
-            global_rejected = s.global_rejected,
-            shutdown_rejected = s.shutdown_rejected,
-            pressure_ticks = s.pressure_ticks,
-            pressure_with_candidates = s.pressure_with_candidates,
-            peak_pressure_candidates = s.peak_pressure_candidates,
-            proposed = s.proposed,
-            selected = s.selected,
-            stale = s.stale,
-            up_5s = s.up[0],
-            up_30s = s.up[1],
-            up_60s = s.up[2],
-            up_300s = s.up[3],
-            down_5s = s.down[0],
-            down_30s = s.down[1],
-            down_60s = s.down[2],
-            down_300s = s.down[3],
-            pending = s.selected - s.up[3] - s.down[3] - s.quiet - s.censored,
-            quiet_300s = s.quiet,
-            censored = s.censored,
-            "UoT pressure observation"
-        );
+        drop(scan);
+        metrics.extend([
+            ("tcp_active", self.tcp.load(Ordering::Relaxed) as u64),
+            ("uot_active", self.uot.load(Ordering::Relaxed) as u64),
+            ("session_rejected_total", total.session),
+            ("global_rejected_total", total.global),
+            ("shutdown_rejected_total", total.shutdown),
+            ("session_rejected_60s", rejected_60s.session),
+            ("global_rejected_60s", rejected_60s.global),
+            ("shutdown_rejected_60s", rejected_60s.shutdown),
+            ("tcp_at_last_global_reject", tcp_at_last_rejection as u64),
+            ("uot_at_last_global_reject", uot_at_last_rejection as u64),
+            ("pressure_active", u64::from(pressure_active)),
+            ("pressure_duration_seconds", pressure_duration_seconds),
+            ("pressure_events_total", pressure_events),
+        ]);
+
+        if detailed {
+            let pending = s
+                .selected
+                .saturating_sub(s.up[3] + s.down[3] + s.quiet + s.censored);
+            metrics.extend([
+                ("uot_last_scan_candidates", candidates as u64),
+                ("uot_last_scan_replied_idle", replied_idle as u64),
+                ("uot_pressure_ticks_total", s.pressure_ticks),
+                (
+                    "uot_pressure_with_candidates_total",
+                    s.pressure_with_candidates,
+                ),
+                (
+                    "uot_peak_pressure_candidates",
+                    s.peak_pressure_candidates as u64,
+                ),
+                ("uot_proposed_total", s.proposed),
+                ("uot_selected_total", s.selected),
+                ("uot_stale_total", s.stale),
+                ("uot_pending", pending),
+                ("uot_quiet_300s_total", s.quiet),
+                ("uot_censored_total", s.censored),
+                ("uot_up_5s_total", s.up[0]),
+                ("uot_up_30s_total", s.up[1]),
+                ("uot_up_60s_total", s.up[2]),
+                ("uot_up_300s_total", s.up[3]),
+                ("uot_down_5s_total", s.down[0]),
+                ("uot_down_30s_total", s.down[1]),
+                ("uot_down_60s_total", s.down[2]),
+                ("uot_down_300s_total", s.down[3]),
+            ]);
+        }
     }
 }
 
@@ -502,7 +614,81 @@ mod tests {
     async fn reject_window(observer: &UotObserver, total: &Semaphore) {
         observer.reject(AdmissionFailure::Global);
         advance(Duration::from_secs(1)).await;
-        observer.tick(total);
+        observer.tick(total, true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_rejection_window_and_pressure_transitions_use_complete_seconds() {
+        let observer = UotObserver::default();
+        let total = Semaphore::new(0);
+        observer.reject(AdmissionFailure::Session);
+        observer.reject_shutdown();
+        observer.reject(AdmissionFailure::Global);
+
+        advance(Duration::from_secs(1)).await;
+        observer.tick(&total, false);
+        let mut metrics = BTreeMap::new();
+        observer.append_metrics(&mut metrics, false);
+        assert_eq!(metrics["global_rejected_60s"], 1);
+        assert_eq!(metrics["session_rejected_60s"], 1);
+        assert_eq!(metrics["shutdown_rejected_60s"], 1);
+        assert_eq!(metrics["pressure_active"], 0);
+
+        observer.reject(AdmissionFailure::Global);
+        advance(Duration::from_secs(1)).await;
+        observer.tick(&total, false);
+        metrics.clear();
+        observer.append_metrics(&mut metrics, false);
+        assert_eq!(metrics["pressure_active"], 1);
+        assert_eq!(metrics["pressure_events_total"], 1);
+        assert_eq!(metrics["pressure_duration_seconds"], 0);
+
+        advance(Duration::from_secs(5)).await;
+        observer.tick(&total, false);
+        metrics.clear();
+        observer.append_metrics(&mut metrics, false);
+        assert_eq!(metrics["pressure_active"], 0);
+        assert_eq!(metrics["pressure_events_total"], 1);
+        assert_eq!(metrics["pressure_duration_seconds"], 5);
+
+        advance(Duration::from_secs(53)).await;
+        observer.tick(&total, false);
+        metrics.clear();
+        observer.append_metrics(&mut metrics, false);
+        assert_eq!(metrics["global_rejected_60s"], 1);
+        assert_eq!(metrics["session_rejected_60s"], 0);
+        assert_eq!(metrics["shutdown_rejected_60s"], 0);
+        advance(Duration::from_secs(1)).await;
+        observer.tick(&total, false);
+        metrics.clear();
+        observer.append_metrics(&mut metrics, false);
+        assert_eq!(metrics["global_rejected_60s"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_detailed_mode_skips_flow_scan_and_detailed_metrics() {
+        let observer = UotObserver::default();
+        let total = Semaphore::new(0);
+        let (_tx, shutdown) = watch::channel(false);
+        let registration = observer.register((1, 1), flow(), shutdown);
+        registration.sent(1);
+        advance(Duration::from_secs(60)).await;
+        observer.reject(AdmissionFailure::Global);
+        advance(Duration::from_secs(1)).await;
+        observer.tick(&total, false);
+
+        let mut metrics = BTreeMap::new();
+        observer.append_metrics(&mut metrics, false);
+        assert!(metrics.contains_key("uot_active"));
+        assert!(metrics.contains_key("pressure_active"));
+        assert!(!metrics.contains_key("uot_selected_total"));
+        assert_eq!(observer.summary().selected, 0);
+
+        observer.append_metrics(&mut metrics, true);
+        assert_eq!(metrics["uot_last_scan_candidates"], 0);
+        assert!(metrics.contains_key("uot_selected_total"));
+        assert!(metrics.contains_key("uot_pending"));
+        assert!(metrics.contains_key("uot_up_300s_total"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -516,7 +702,7 @@ mod tests {
         reject_window(&observer, &total).await;
         observer.reject(AdmissionFailure::Session);
         advance(Duration::from_secs(1)).await;
-        observer.tick(&total);
+        observer.tick(&total, true);
         reject_window(&observer, &total).await;
         assert_eq!(observer.summary().selected, 0);
         total.add_permits(1);
@@ -596,17 +782,17 @@ mod tests {
                 observer.reject(AdmissionFailure::Global);
             }
             advance(Duration::from_secs(1)).await;
-            observer.tick(&total);
+            observer.tick(&total, true);
         }
         assert_eq!(observer.summary().selected, 4);
         registrations[0].received();
         registrations[1].flow.close_gracefully();
         registrations[2].flow.abort();
         advance(Duration::from_secs(61)).await;
-        observer.tick(&total);
+        observer.tick(&total, true);
         assert_eq!(observer.scan.lock().unwrap().replied_idle, 1);
         advance(Duration::from_secs(240)).await;
-        observer.tick(&total);
+        observer.tick(&total, true);
         reject_window(&observer, &total).await;
         reject_window(&observer, &total).await;
         let s = observer.summary();
@@ -638,8 +824,8 @@ mod tests {
                 observer.reject(AdmissionFailure::Global);
             }
             advance(Duration::from_secs(1)).await;
-            observer.tick(&total);
-            observer.tick(&total);
+            observer.tick(&total, true);
+            observer.tick(&total, true);
             assert_eq!(observer.summary().selected, (n * 4).min(32));
             if n == 1 {
                 for s in streams.iter().step_by(12) {
@@ -676,7 +862,7 @@ mod tests {
         // The other listener may still be draining successfully.
         first_tx.send_replace(true);
         second_tx.send_replace(true);
-        observer.report(&total, &first_rx);
+        observer.settle(&first_rx);
         assert_eq!(observer.summary().censored, 1);
         second.received();
         drop(first);

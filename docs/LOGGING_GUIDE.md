@@ -1,6 +1,6 @@
 # AnyTLS 日志与故障定位
 
-`anytls-server` 和 `anytls-client` 都支持 `-L` 或 `--log-level`，默认值为 `info`。Linux 发布包的 systemd 示例将服务端设为 `warn`。两个程序都优先使用可解析的 `RUST_LOG` 环境变量，未设置或解析失败时使用命令行配置。
+`anytls-server` 和 `anytls-client` 都支持 `-L` 或 `--log-level`，默认值为 `info`。Linux 发布包的 systemd 示例保留 `warn` 及以上日志，并单独开启指标事件的 `info`。两个程序都优先使用可解析的 `RUST_LOG` 环境变量，未设置或解析失败时使用命令行配置。
 
 ## 选择记录范围
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 仅错误 | `-L error` |
 | 错误和告警，例如证书监控失败 | `-L warn` |
-| 启动、连接、代理目标及已启用的 UoT 压力汇总 | `-L info` |
+| 启动、连接、代理目标及退出汇总 | `-L info` |
 | 单个模块的调试信息 | `RUST_LOG=warn,anytls_rs::session=debug` |
 | 短时间追踪收发和流状态变化 | `RUST_LOG=warn,anytls_rs::session=trace` |
 
@@ -35,19 +35,30 @@ journalctl -u anytls-server.service --since "15 minutes ago" --no-pager
 journalctl -u anytls-server.service -f
 ```
 
-需要单独观察 UoT 时，在 `/etc/anytls/server.env` 的现有 `ANYTLS_ARGS` 内追加 `--observe-uot-pressure`，并在文件中另起一行设置过滤器。
-
-```ini
-RUST_LOG=warn,anytls_rs::session::uot_observer=info
-```
-
-执行 `sudo systemctl restart anytls-server.service` 让参数生效。单实例重启会短暂中断接入，请选择合适的时间。仅修改环境文件无需 `daemon-reload`。证书重载不会重新读取参数。排查结束后恢复原配置并重启。
+指标默认只在内存中累计。连续两个完整秒都有全局流拒绝时，服务端记录一次 WARN。连续五个完整秒没有全局流拒绝时，记录一次 INFO。收到 SIGTERM 或 SIGINT 后，服务端在排空完成或强制终止剩余会话后记录一条 INFO 汇总。筛选这些事件可用下列命令。
 
 ```sh
-journalctl -u anytls-server.service --since "30 minutes ago" --no-pager | grep uot_pressure
+journalctl -u anytls-server.service --since "1 hour ago" --no-pager |
+  grep -E 'Stream pressure (started|recovered)|Server metrics final'
 ```
 
-启用后约每分钟及监听器排空结束时输出汇总。按相邻汇总的计数差判断压力来源，避免跨重启比较。需要逐轮检查时，将上述模块改为 `debug`。参见[观测字段与统计口径](SERVER_COMPATIBILITY.md#uot-压力观测)。
+`*_at_shutdown` 记录排空前的连接、流、协议占用和压力状态，压力持续时间也取自这一时刻。`forced_shutdown=true` 表示排空超时。其他计数取自结算后的快照。重启会清零，强杀或崩溃可能没有退出汇总。仅设置 `--log-level warn` 会过滤恢复和退出事件。示例在 `/etc/anytls/server.env` 内单独设置 `RUST_LOG=warn,anytls_metrics=info`。如已设置其他过滤规则，把 `,anytls_metrics=info` 加在末尾。
+
+## 本地指标
+
+使用新版 systemd 示例时，直接用服务账号读取当前实例。查询无需服务密码。以下命令分别显示概览、UoT 数据和可供采集脚本读取的 Prometheus 文本。
+
+```sh
+sudo -u anytls /opt/anytls/anytls-server metric
+sudo -u anytls /opt/anytls/anytls-server metric uot
+sudo -u anytls /opt/anytls/anytls-server metric --format prometheus
+```
+
+先比较 `global_rejected_60s` 和 `session_rejected_60s`。前者持续增长时检查 `streams_active`、`max_streams` 和 `uot_initializing`。只有后者增长时优先检查单会话上限。需要估算空闲流的复用情况时，在现有 `ANYTLS_ARGS` 内追加 `--observe-uot-pressure`，重启后查看 [UoT 采样字段](SERVER_COMPATIBILITY.md#uot-压力观测)。采样不会主动关闭流。
+
+手动运行 Unix 服务端时，在可信路径下为服务账号创建权限为 `0700` 的专用目录，在启动参数中加 `--metrics-socket /run/anytls/metrics.sock`。查询默认使用该路径，其他路径用 `metric --socket /绝对路径/metrics.sock`。套接字权限为 `0600`。路径被占用时服务拒绝启动，先确认是否已有实例运行。异常退出留下的套接字应在确认没有实例使用后再清理。未指定该参数时没有查询入口，压力事件和停机汇总仍可用。
+
+已有 systemd 部署升级二进制后仍沿用本机配置。启用查询时在 unit 的 `[Service]` 段增加 `RuntimeDirectory=anytls` 和 `RuntimeDirectoryMode=0700`，在 `server.env` 内的 `ANYTLS_ARGS` 增加上述套接字参数。修改 unit 后执行 `sudo systemctl daemon-reload`，再择时执行 `sudo systemctl restart anytls-server.service`。单实例重启会短暂中断接入。
 
 ## 定位会话错误
 

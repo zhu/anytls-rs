@@ -4,10 +4,11 @@ use crate::padding::PaddingFactory;
 use crate::server::handler::TcpProxyHandler;
 use crate::session::Session;
 use crate::session::flow_control::InboundByteBudget;
-use crate::session::uot_observer::UotObserver;
+use crate::session::server_metrics::{AdmissionLimit, ServerMetrics};
 use crate::util::{
     AnyTlsError, Result, StringMap, authenticate_client, configure_tcp_stream, hash_password,
 };
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -34,12 +35,12 @@ struct ConnectionContext {
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
     udp_init_timeout: Duration,
-    uot_observer: Option<Arc<UotObserver>>,
+    metrics: Arc<ServerMetrics>,
     server_settings: Option<StringMap>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
     max_streams_per_session: usize,
-    total_streams: Arc<Semaphore>,
+    total_streams: Arc<AdmissionLimit>,
     inbound_bytes: Arc<InboundByteBudget>,
 }
 
@@ -50,12 +51,13 @@ pub struct Server {
     padding: Arc<PaddingFactory>,
     on_new_stream: Option<StreamCallback>,
     udp_init_timeout: Duration,
-    uot_observer: Option<Arc<UotObserver>>,
+    metrics: Arc<ServerMetrics>,
     server_settings: Option<StringMap>,
-    connection_limit: Arc<Semaphore>,
+    started: time::Instant,
+    connection_limit: AdmissionLimit,
     handshake_timeout: Duration,
     max_streams_per_session: usize,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<AdmissionLimit>,
     inbound_bytes: Arc<InboundByteBudget>,
 }
 
@@ -90,12 +92,13 @@ impl Server {
             padding,
             on_new_stream: None,
             udp_init_timeout: Duration::ZERO,
-            uot_observer: None,
+            metrics: Arc::new(ServerMetrics::default()),
             server_settings,
-            connection_limit: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
+            started: time::Instant::now(),
+            connection_limit: AdmissionLimit::new(DEFAULT_MAX_CONNECTIONS),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
-            stream_limit: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
+            stream_limit: Arc::new(AdmissionLimit::new(DEFAULT_MAX_STREAMS)),
             inbound_bytes: Arc::new(InboundByteBudget::default()),
         }
     }
@@ -108,8 +111,8 @@ impl Server {
     }
 
     /// Enable aggregate UoT stream admission observation.
-    pub fn with_uot_pressure_observation(mut self, enabled: bool) -> Self {
-        self.uot_observer = enabled.then(|| Arc::new(UotObserver::default()));
+    pub fn with_uot_pressure_observation(self, enabled: bool) -> Self {
+        self.metrics.observe_uot(enabled);
         self
     }
 
@@ -138,7 +141,7 @@ impl Server {
                 "handshake_timeout must be positive".into(),
             ));
         }
-        self.connection_limit = Arc::new(Semaphore::new(max_connections));
+        self.connection_limit = AdmissionLimit::new(max_connections);
         self.handshake_timeout = handshake_timeout;
         Ok(self)
     }
@@ -157,8 +160,35 @@ impl Server {
             return Err(AnyTlsError::Config("stream limits are out of range".into()));
         }
         self.max_streams_per_session = max_streams_per_session;
-        self.stream_limit = Arc::new(Semaphore::new(max_streams));
+        self.stream_limit = Arc::new(AdmissionLimit::new(max_streams));
         Ok(self)
+    }
+
+    /// Read this server's aggregate counters and gauges. Concurrent activity
+    /// may change gauges between reads. Detailed UoT samples are opt-in.
+    pub fn metrics(&self) -> BTreeMap<&'static str, u64> {
+        let mut metrics = self.metrics.snapshot();
+        let streams = self.stream_limit.active();
+        metrics.extend([
+            ("uptime_seconds", self.started.elapsed().as_secs()),
+            ("max_connections", self.connection_limit.capacity as u64),
+            ("connections_active", self.connection_limit.active() as u64),
+            ("connections_total", self.connection_limit.total()),
+            ("connections_peak", self.connection_limit.peak()),
+            ("max_streams", self.stream_limit.capacity as u64),
+            (
+                "max_streams_per_session",
+                self.max_streams_per_session.min(u32::MAX as usize) as u64,
+            ),
+            ("streams_active", streams as u64),
+            (
+                "streams_available",
+                (self.stream_limit.capacity - streams) as u64,
+            ),
+            ("streams_total", self.stream_limit.total()),
+            ("streams_peak", self.stream_limit.peak()),
+        ]);
+        metrics
     }
 
     /// Start the server and listen for connections.
@@ -181,34 +211,23 @@ impl Server {
         drain_timeout: Duration,
     ) -> Result<()> {
         tracing::info!("[Server] Listening on {}", listener.local_addr()?);
-        if self.uot_observer.is_some() {
+        if self.metrics.detailed() {
             tracing::info!("[Server] UoT pressure observation enabled");
         }
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut observation_interval = self.uot_observer.as_ref().map(|_| {
-            let start = time::Instant::now() + Duration::from_secs(1);
-            let mut interval = time::interval_at(start, Duration::from_secs(1));
-            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            interval
-        });
+        let second = Duration::from_secs(1);
+        let mut observation_interval = time::interval_at(time::Instant::now() + second, second);
+        observation_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let mut accept_backoff = ACCEPT_BACKOFF_MIN;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                _ = async {
-                    if let Some(interval) = observation_interval.as_mut() {
-                        interval.tick().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    if let Some(observer) = &self.uot_observer {
-                        observer.tick(&self.stream_limit);
-                    }
+                _ = observation_interval.tick() => {
+                    self.metrics.pressure.tick(&self.stream_limit.permits, self.metrics.detailed());
                 }
                 result = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = result {
@@ -232,10 +251,11 @@ impl Server {
                         }
                     };
                     accept_backoff = ACCEPT_BACKOFF_MIN;
-                    let Ok(permit) = self.connection_limit.clone().try_acquire_owned() else {
+                    let Ok(permit) = self.connection_limit.permits.clone().try_acquire_owned() else {
                         tracing::debug!("[Server] Connection limit reached; rejecting {}", addr);
                         continue;
                     };
+                    self.connection_limit.admitted();
                     let Some(handshake_permit) =
                         try_acquire_handshake_permit(&handshake_slots)
                     else {
@@ -248,7 +268,7 @@ impl Server {
                         padding: Arc::clone(&self.padding),
                         on_new_stream: self.on_new_stream.clone(),
                         udp_init_timeout: self.udp_init_timeout,
-                        uot_observer: self.uot_observer.clone(),
+                        metrics: self.metrics.clone(),
                         server_settings: self.server_settings.clone(),
                         handshake_timeout: self.handshake_timeout,
                         shutdown: shutdown_rx.clone(),
@@ -274,6 +294,10 @@ impl Server {
             }
         }
 
+        // Forced cancellation can leave nested proxy tasks awaiting destruction.
+        // Capture occupancy before shutdown starts tearing down their guards.
+        let before_drain = tracing::enabled!(target: "anytls_metrics", tracing::Level::INFO)
+            .then(|| self.metrics());
         shutdown_tx.send_replace(true);
         drop(listener);
         tracing::info!(
@@ -298,10 +322,35 @@ impl Server {
             connections.abort_all();
         }
         while connections.join_next().await.is_some() {}
-        if let Some(observer) = &self.uot_observer {
-            observer.report(&self.stream_limit, &shutdown_rx);
+        self.metrics.pressure.settle(&shutdown_rx);
+        if let Some(before_drain) = before_drain {
+            self.log_final_metrics(before_drain, deadline_expired);
         }
         Ok(())
+    }
+
+    fn log_final_metrics(&self, before: BTreeMap<&str, u64>, forced_shutdown: bool) {
+        use std::fmt::Write;
+        let mut totals = String::new();
+        for (key, value) in self.metrics() {
+            if key.ends_with("_total") || key.ends_with("_peak") || key == "uot_pending" {
+                write!(totals, " {key}={value}").unwrap();
+            }
+        }
+        tracing::info!(
+            target: "anytls_metrics",
+            forced_shutdown,
+            uptime_seconds = self.started.elapsed().as_secs(),
+            connections_at_shutdown = before["connections_active"],
+            streams_at_shutdown = before["streams_active"],
+            tcp_at_shutdown = before["tcp_active"],
+            uot_at_shutdown = before["uot_active"],
+            uot_initializing_at_shutdown = before["uot_initializing"],
+            pressure_at_shutdown = before["pressure_active"],
+            pressure_duration_seconds = before["pressure_duration_seconds"],
+            uot_observation_enabled = before["uot_observation_enabled"],
+            "Server metrics final{totals}"
+        );
     }
 }
 
@@ -325,7 +374,7 @@ async fn handle_connection(
         padding,
         on_new_stream,
         udp_init_timeout,
-        uot_observer,
+        metrics,
         server_settings,
         handshake_timeout,
         mut shutdown,
@@ -387,7 +436,7 @@ async fn handle_connection(
         max_streams_per_session,
         total_streams,
         inbound_bytes,
-        uot_observer,
+        metrics,
     );
     session.set_peer_addr(peer_addr);
     session.set_shutdown_receiver(shutdown);
@@ -567,12 +616,12 @@ mod tests {
                 padding: PaddingFactory::default(),
                 on_new_stream: None,
                 udp_init_timeout: Duration::ZERO,
-                uot_observer: None,
+                metrics: Arc::new(ServerMetrics::default()),
                 server_settings: None,
                 handshake_timeout,
                 shutdown,
                 max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
-                total_streams: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
+                total_streams: Arc::new(AdmissionLimit::new(DEFAULT_MAX_STREAMS)),
                 inbound_bytes: Arc::new(InboundByteBudget::default()),
             },
             shutdown_tx,
@@ -778,6 +827,7 @@ mod tests {
         .with_udp_init_timeout(Duration::from_millis(100))
         .with_stream_limits(1, 1)
         .unwrap();
+        let metrics = server.metrics.clone();
         let running = RunningServer::start(server, client_config).await;
         let mut client = running.connect().await;
         client.settings().await;
@@ -791,6 +841,10 @@ mod tests {
             client.frame_for(Command::Fin, id).await;
         }
         running.stop().await;
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot["uot_initializing"], 0);
+        assert_eq!(snapshot["uot_first_byte_timeouts_total"], 2);
+        assert_eq!(snapshot["uot_header_timeouts_total"], 0);
     }
 
     #[test]
@@ -888,7 +942,7 @@ mod tests {
 
     async fn wait_for_permits(server: &Server, count: usize) {
         timeout(TEST_DEADLINE, async {
-            while server.connection_limit.available_permits() != count {
+            while server.connection_limit.permits.available_permits() != count {
                 tokio::task::yield_now().await;
             }
         })
@@ -898,7 +952,7 @@ mod tests {
 
     async fn wait_for_stream_permits(server: &Server, count: usize) {
         timeout(TEST_DEADLINE, async {
-            while server.stream_limit.available_permits() != count {
+            while server.stream_limit.permits.available_permits() != count {
                 tokio::task::yield_now().await;
             }
         })
@@ -939,10 +993,15 @@ mod tests {
         wait_for_permits(&server, 1).await;
         let mut next = TcpStream::connect(address).await.unwrap();
         wait_for_permits(&server, 0).await;
+        let metrics = server.metrics();
+        assert_eq!(metrics["connections_active"], 1);
+        assert_eq!(metrics["connections_total"], 2);
+        assert_eq!(metrics["connections_peak"], 1);
         // Dropping the serving future also owns and cancels accepted connections.
         serving.abort();
         let _ = serving.await;
         wait_for_permits(&server, 1).await;
+        assert_eq!(server.metrics()["connections_active"], 0);
         assert_eq!(
             timeout(TEST_DEADLINE, next.read(&mut [0]))
                 .await
@@ -1480,8 +1539,8 @@ mod tests {
                 stream.release_admission();
             });
         });
-        let observer = server.uot_observer.as_ref().unwrap().clone();
-        let total_streams = server.stream_limit.clone();
+        let metrics = server.metrics.clone();
+        let total_streams = server.stream_limit.permits.clone();
         let running = RunningServer::start(server, client_config).await;
         let mut first = running.connect().await;
         let mut second = running.connect().await;
@@ -1509,7 +1568,7 @@ mod tests {
             global_rejection.data,
             Bytes::from_static(b"server stream limit reached")
         );
-        assert_eq!(observer.rejection_counts(), (1, 1, 0));
+        assert_eq!(metrics.pressure.rejection_counts(), (1, 1, 0));
 
         first.send(Frame::control(Command::Fin, 1)).await;
         timeout(TEST_DEADLINE, async {
@@ -1526,7 +1585,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reused.id(), 2);
-        assert_eq!(observer.rejection_counts(), (1, 1, 0));
+        assert_eq!(metrics.pressure.rejection_counts(), (1, 1, 0));
         drop(reused);
 
         second.send(Frame::control(Command::Fin, 2)).await;

@@ -6,6 +6,7 @@
 //! UoT address types 0/1/2 for IPv4/IPv6/domain. Responses carry the UDP source.
 //! Version 1 uses the same unconnected packet format without an initial request.
 
+use crate::session::server_metrics::{ServerMetrics, Traffic};
 use crate::session::uot_observer::Registration;
 use crate::session::{Session, Stream, StreamReader};
 use crate::util::{AnyTlsError, Result, resolve_host_addresses_with_cache};
@@ -42,6 +43,13 @@ pub(super) async fn handle_udp_over_tcp_with_timeout(
     proxy(stream, true, first_byte_timeout, Some(session)).await
 }
 
+pub(super) async fn handle_udp_over_tcp_v1_with_session(
+    stream: Arc<Stream>,
+    session: &Session,
+) -> Result<()> {
+    proxy(stream, false, Duration::ZERO, Some(session)).await
+}
+
 /// Handle a legacy version 1 stream addressed to `sp.udp-over-tcp.arpa`.
 pub async fn handle_udp_over_tcp_v1(stream: Arc<Stream>) -> Result<()> {
     proxy(stream, false, Duration::ZERO, None).await
@@ -64,11 +72,15 @@ async fn proxy(
         bytes_out = field::Empty
     );
     let stats = UdpStats::default();
+    let metrics = session.and_then(Session::metrics);
+    let traffic = metrics.map(|metrics| &metrics.uot);
     let result = async {
         let mut observation = None;
         let targets = if version_two {
+            let initializing = metrics.map(|metrics| metrics.initializing());
             let mut reader = stream.reader().lock().await;
-            let targets = read_initial_request(&mut reader, first_byte_timeout).await?;
+            let targets = read_initial_request(&mut reader, first_byte_timeout, metrics).await?;
+            drop(initializing);
             if targets.is_some() && let Some(session) = session
                 && let Some(observer) = session.uot_observer()
                 && let Some(flow) = reader.flow()
@@ -83,8 +95,8 @@ async fn proxy(
         let sockets = UdpSockets::default();
 
         tokio::select! {
-            result = stream_to_udp(&stream, &sockets, targets.as_deref(), &stats, observation.as_ref()) => result,
-            result = udp_to_stream(&stream, &sockets, targets.is_some(), &stats, observation.as_ref()) => result,
+            result = stream_to_udp(&stream, &sockets, targets.as_deref(), &stats, observation.as_ref(), traffic) => result,
+            result = udp_to_stream(&stream, &sockets, targets.is_some(), &stats, observation.as_ref(), traffic) => result,
         }
     }
     .instrument(span.clone())
@@ -286,6 +298,7 @@ impl Destination {
 async fn read_initial_request(
     reader: &mut StreamReader,
     first_byte_timeout: Duration,
+    metrics: Option<&ServerMetrics>,
 ) -> Result<Option<Vec<SocketAddr>>> {
     let mode = if first_byte_timeout.is_zero() {
         read_byte(reader).await?
@@ -293,6 +306,9 @@ async fn read_initial_request(
         timeout(first_byte_timeout, read_byte(reader))
             .await
             .map_err(|_| {
+                if let Some(metrics) = metrics {
+                    metrics.first_byte_timeout();
+                }
                 AnyTlsError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "UDP initial request first byte timed out",
@@ -310,6 +326,9 @@ async fn read_initial_request(
     })
     .await
     .map_err(|_| {
+        if let Some(metrics) = metrics {
+            metrics.header_timeout();
+        }
         AnyTlsError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
             "UDP initial request header timed out",
@@ -377,6 +396,7 @@ async fn stream_to_udp(
     connected_targets: Option<&[SocketAddr]>,
     stats: &UdpStats,
     observation: Option<&Registration<'_>>,
+    traffic: Option<&Traffic>,
 ) -> Result<()> {
     let mut reader = stream.reader().lock().await;
     while let Some(UdpPacket {
@@ -402,6 +422,9 @@ async fn stream_to_udp(
         if let Some(observation) = observation {
             observation.sent(sent);
         }
+        if let Some(traffic) = traffic {
+            traffic.upload(sent);
+        }
         stream.acknowledge_all_input_delivery();
         stats.packets_out.fetch_add(1, Ordering::Relaxed);
         stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
@@ -415,6 +438,7 @@ async fn udp_to_stream(
     is_connect: bool,
     stats: &UdpStats,
     observation: Option<&Registration<'_>>,
+    traffic: Option<&Traffic>,
 ) -> Result<()> {
     loop {
         let (packet, length) = sockets.recv_encoded(is_connect, observation).await?;
@@ -422,6 +446,9 @@ async fn udp_to_stream(
             .send_data(packet)
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
+        if let Some(traffic) = traffic {
+            traffic.download(length);
+        }
         stats.packets_in.fetch_add(1, Ordering::Relaxed);
         stats.bytes_in.fetch_add(length as u64, Ordering::Relaxed);
     }
@@ -489,7 +516,7 @@ mod tests {
         let started_at = tokio::time::Instant::now();
         let error = timeout(
             Duration::from_secs(3),
-            read_initial_request(&mut reader, Duration::from_secs(2)),
+            read_initial_request(&mut reader, Duration::from_secs(2), None),
         )
         .await
         .expect("first-byte timeout should finish within the test bound")
@@ -502,6 +529,21 @@ mod tests {
             error,
             AnyTlsError::Io(error) if error.kind() == io::ErrorKind::TimedOut
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_uot_address_counts_as_a_header_timeout_only() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(Bytes::from_static(&[1, 1])).unwrap();
+        let mut reader = StreamReader::new(1, receiver);
+        let metrics = ServerMetrics::default();
+        let error = read_initial_request(&mut reader, Duration::from_secs(2), Some(&metrics))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AnyTlsError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot["uot_first_byte_timeouts_total"], 0);
+        assert_eq!(snapshot["uot_header_timeouts_total"], 1);
     }
 
     #[tokio::test]
@@ -524,7 +566,7 @@ mod tests {
             writer.try_send((1, Bytes::from_static(b"busy"))).unwrap();
             let (stream, _) = Stream::new(1, StreamReader::new(1, reader), writer);
             let stats = UdpStats::default();
-            let mut blocked = task::spawn(udp_to_stream(&stream, &first, true, &stats, None));
+            let mut blocked = task::spawn(udp_to_stream(&stream, &first, true, &stats, None, None));
 
             sender
                 .send_to(b"first", destination(first_socket))
