@@ -25,16 +25,6 @@ impl Decoder for FrameCodec {
             return Ok(None);
         }
 
-        // Save position before parsing header
-        let before_header = src.len();
-
-        // Save first few bytes for debugging
-        let header_preview = if src.len() >= 20 {
-            format!("{:?}", &src[..20])
-        } else {
-            format!("{:?}", &src[..])
-        };
-
         // Parse header WITHOUT consuming bytes (use peek methods)
         // We'll only consume them if we have enough payload
         let mut header_reader = &src[..HEADER_OVERHEAD_SIZE];
@@ -57,16 +47,12 @@ impl Decoder for FrameCodec {
         }
 
         tracing::debug!(
-            "[FrameCodec] decode: Parsing header (buffer had {} bytes, preview: {})",
-            before_header,
-            header_preview
-        );
-        tracing::debug!(
-            "[FrameCodec] decode: Parsed header cmd={:?} (byte={}), stream_id={}, data_len={}",
-            cmd,
+            cmd = ?cmd,
             cmd_byte,
             stream_id,
-            data_len
+            data_len,
+            buffer_len = src.len(),
+            "[FrameCodec] decode: Parsed frame header"
         );
 
         // Check if we have enough data (header + payload)
@@ -91,13 +77,6 @@ impl Decoder for FrameCodec {
         } else {
             Bytes::new()
         };
-
-        tracing::debug!(
-            "[FrameCodec] decode: Successfully decoded frame cmd={:?}, stream_id={}, data_len={}",
-            cmd,
-            stream_id,
-            data_len
-        );
 
         Ok(Some(Frame {
             cmd,

@@ -586,15 +586,6 @@ impl Session {
                     iteration,
                     buffer.len()
                 );
-                tracing::trace!(
-                    session_id = session_id,
-                    "[Session] recv_loop: Buffer contents (first 50 bytes): {:?}",
-                    if buffer.len() >= 50 {
-                        &buffer[..50]
-                    } else {
-                        &buffer[..]
-                    }
-                );
             }
         }
 
@@ -1211,15 +1202,17 @@ impl Session {
         use tokio_util::codec::Encoder;
         let frame_cmd = frame.cmd;
         let frame_stream_id = frame.stream_id;
+        let frame_data_len = frame.data.len();
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::new();
         codec.encode(frame, &mut buffer)?;
         tracing::trace!(
             session_id = self.id(),
-            "[Session] write_frame: encoded frame cmd={:?}, stream_id={}, buffer_len={}",
-            frame_cmd,
-            frame_stream_id,
-            buffer.len()
+            cmd = ?frame_cmd,
+            stream_id = frame_stream_id,
+            data_len = frame_data_len,
+            buffer_len = buffer.len(),
+            "[Session] write_frame: encoded frame"
         );
 
         // Check if buffering
@@ -1268,17 +1261,6 @@ impl Session {
             }
         }
 
-        // Log what we're about to send
-        if buffer.len() >= 7 {
-            tracing::info!(
-                "[Session] About to send frame header: cmd={}, stream_id={:?}, data_len={:?}, total_buffer_len={}",
-                buffer[0],
-                u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]),
-                u16::from_be_bytes([buffer[5], buffer[6]]),
-                buffer.len()
-            );
-        }
-
         // Write with padding if enabled
         self.write_with_padding(buffer).await
     }
@@ -1322,10 +1304,6 @@ impl Session {
             );
             writer.write_all(&buffer).await?;
             writer.flush().await?;
-            tracing::info!(
-                "[Session] write_with_padding: Successfully wrote {} bytes to connection",
-                buffer.len()
-            );
             write_guard.complete = true;
             return Ok(());
         }
@@ -1396,12 +1374,6 @@ impl Session {
                     size,
                     remain_payload_len
                 );
-                if size >= 7 {
-                    tracing::debug!(
-                        "[Session] write_with_padding: First 7 bytes being sent: {:?}",
-                        &buffer[..7]
-                    );
-                }
                 writer.write_all(&buffer[..size]).await?;
                 buffer = buffer.split_off(size);
             } else if remain_payload_len > 0 {
