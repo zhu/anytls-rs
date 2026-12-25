@@ -72,11 +72,14 @@ async fn wait_for_certificate_serial(reloader: &CertReloader, expected_serial: &
 async fn assert_served_certificate(reloader: &CertReloader, expected: CertificateDer<'static>) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(expected.clone()).unwrap();
-    let config = rustls::ClientConfig::builder()
+    let acceptor = reloader.get_acceptor();
+    let provider = Arc::clone(acceptor.config().crypto_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("server TLS provider must support the safe protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
-    let acceptor = reloader.get_acceptor();
     let (client, server) = tokio::io::duplex(16 * 1024);
     let (client, server) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(

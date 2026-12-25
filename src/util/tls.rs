@@ -1,11 +1,22 @@
 //! TLS utilities for certificate generation and configuration
 
 use crate::util::{AnyTlsError, Result};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::ServerConfig;
 use rustls::{ClientConfig, RootCertStore};
 use std::sync::Arc;
 use std::{fs::File, path::Path};
+
+pub(crate) fn default_crypto_provider() -> Arc<CryptoProvider> {
+    if CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    Arc::clone(
+        CryptoProvider::get_default().expect("a default TLS crypto provider must be installed"),
+    )
+}
 
 impl From<rustls::Error> for AnyTlsError {
     fn from(err: rustls::Error) -> Self {
@@ -60,7 +71,8 @@ pub fn generate_key_pair_with_name(
 pub fn create_server_config() -> Result<Arc<ServerConfig>> {
     let (cert, key) = generate_key_pair()?;
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
 
@@ -87,7 +99,8 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(
     let key = PrivateKeyDer::from_pem_reader(key_file)
         .map_err(|e| AnyTlsError::Tls(format!("failed to parse private key: {e}")))?;
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
@@ -157,7 +170,8 @@ pub fn create_client_config() -> Result<Arc<ClientConfig>> {
     // For testing, we'll accept any certificate
     // In production, you should load proper root certificates
 
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 

@@ -481,6 +481,7 @@ async fn run_stream_handlers(
 mod tests {
     use super::*;
     use crate::protocol::{Command, Frame, FrameCodec, MAX_FRAME_PAYLOAD_SIZE};
+    use crate::util::tls::default_crypto_provider;
     use crate::util::{create_server_config, generate_key_pair};
     use bytes::{Bytes, BytesMut};
     use rustls::pki_types::ServerName;
@@ -530,13 +531,17 @@ mod tests {
 
     fn tls_configs() -> (Arc<TlsAcceptor>, Arc<rustls::ClientConfig>) {
         let (certificate, key) = generate_key_pair().unwrap();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![certificate.clone()], key)
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         (
@@ -760,31 +765,19 @@ mod tests {
 
     #[tokio::test]
     async fn completed_tls_without_authentication_has_a_deadline() {
-        let (cert, key) = generate_key_pair().unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.clone()).unwrap();
-        let client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+        let (acceptor, client_config) = tls_configs();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let accepted = listener.accept().await.unwrap();
-        let (context, _shutdown_tx) = test_context(
-            Arc::new(TlsAcceptor::from(Arc::new(server_config))),
-            Duration::from_millis(500),
-        );
+        let (context, _shutdown_tx) = test_context(acceptor, Duration::from_millis(500));
         let handler = tokio::spawn(handle_connection(
             accepted,
             test_handshake_permit(),
             context,
         ));
-        let connector = TlsConnector::from(Arc::new(client_config));
+        let connector = TlsConnector::from(client_config);
         let _tls = connector
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await
