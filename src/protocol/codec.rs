@@ -1,7 +1,7 @@
 use crate::protocol::frame::{
     Command, Frame, HEADER_OVERHEAD_SIZE, MAX_CONTROL_PAYLOAD_SIZE, MAX_FRAME_PAYLOAD_SIZE,
 };
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -91,13 +91,28 @@ impl Encoder<Frame> for FrameCodec {
 
     fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let data_len = item.data.len();
-        if !command_allows_payload(item.cmd) && data_len != 0 {
+        let header = Self::encode_header(&item)?;
+        dst.reserve(HEADER_OVERHEAD_SIZE + data_len);
+        dst.extend_from_slice(&header);
+        dst.extend_from_slice(&item.data);
+        Ok(())
+    }
+}
+
+impl FrameCodec {
+    /// Validate and encode only the fixed header for a frame whose payload is
+    /// already held by the caller. Keeping validation here makes the direct
+    /// session write path follow the same wire constraints as `Encoder`.
+    pub(crate) fn encode_header(frame: &Frame) -> io::Result<[u8; HEADER_OVERHEAD_SIZE]> {
+        let cmd = frame.cmd;
+        let data_len = frame.data.len();
+        if !command_allows_payload(cmd) && data_len != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control command must not contain a payload",
             ));
         }
-        if command_has_bounded_control_payload(item.cmd) && data_len > MAX_CONTROL_PAYLOAD_SIZE {
+        if command_has_bounded_control_payload(cmd) && data_len > MAX_CONTROL_PAYLOAD_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("control payload exceeds {MAX_CONTROL_PAYLOAD_SIZE} bytes"),
@@ -110,20 +125,11 @@ impl Encoder<Frame> for FrameCodec {
             ));
         }
 
-        // Reserve space: header + data
-        dst.reserve(HEADER_OVERHEAD_SIZE + data_len);
-
-        // Write header
-        dst.put_u8(item.cmd.into());
-        dst.put_u32(item.stream_id);
-        dst.put_u16(data_len as u16);
-
-        // Write data
-        if !item.data.is_empty() {
-            dst.extend_from_slice(&item.data);
-        }
-
-        Ok(())
+        let mut header = [0; HEADER_OVERHEAD_SIZE];
+        header[0] = cmd.into();
+        header[1..5].copy_from_slice(&frame.stream_id.to_be_bytes());
+        header[5..7].copy_from_slice(&(data_len as u16).to_be_bytes());
+        Ok(header)
     }
 }
 
@@ -147,6 +153,7 @@ fn command_has_bounded_control_payload(cmd: Command) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::BufMut;
 
     #[tokio::test]
     async fn test_encode_decode() {

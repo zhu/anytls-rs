@@ -37,6 +37,14 @@ struct HeartbeatState {
     last_received: tokio::sync::Mutex<Instant>,
 }
 
+enum FrameWrite {
+    Encoded(BytesMut),
+    LargeData {
+        header: [u8; crate::protocol::HEADER_OVERHEAD_SIZE],
+        payload: Bytes,
+    },
+}
+
 /// Session manages multiple streams over a single TLS connection
 type StreamDataReceiver = mpsc::Receiver<(u32, Bytes)>;
 const CONTROL_FRAME_QUEUE_CAPACITY: usize = 32;
@@ -1270,6 +1278,23 @@ impl Session {
         let frame_cmd = frame.cmd;
         let frame_stream_id = frame.stream_id;
         let frame_data_len = frame.data.len();
+        // Large server replies benefit from avoiding a second payload copy.
+        // Keep small frames and any buffered prefix on the contiguous path.
+        if frame_cmd == Command::Push
+            && frame_data_len > 8192
+            && !self.send_padding
+            && !self.buffering.load(std::sync::atomic::Ordering::Relaxed)
+            && self.buffer.lock().await.is_empty()
+        {
+            let header = FrameCodec::encode_header(&frame)?;
+            return self
+                .write_transport(FrameWrite::LargeData {
+                    header,
+                    payload: frame.data,
+                })
+                .await;
+        }
+
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::new();
         codec.encode(frame, &mut buffer)?;
@@ -1329,15 +1354,14 @@ impl Session {
         }
 
         // Write with padding if enabled
-        self.write_with_padding(buffer).await
+        self.write_transport(FrameWrite::Encoded(buffer)).await
     }
 
-    /// Write buffer to connection with padding applied
-    async fn write_with_padding(&self, buffer: BytesMut) -> Result<()> {
+    async fn write_transport(&self, frame: FrameWrite) -> Result<()> {
         let result = tokio::select! {
             biased;
             _ = self.closed() => return Err(AnyTlsError::SessionClosed),
-            result = self.write_with_padding_inner(buffer) => result,
+            result = self.write_transport_inner(frame) => result,
         };
         // The inner future (and its writer guard) has been dropped before
         // closing. Closing while holding that mutex would deadlock.
@@ -1347,7 +1371,7 @@ impl Session {
         }
     }
 
-    async fn write_with_padding_inner(&self, mut buffer: BytesMut) -> std::io::Result<()> {
+    async fn write_transport_inner(&self, frame: FrameWrite) -> std::io::Result<()> {
         use crate::padding::CHECK_MARK;
         use crate::protocol::{Command, HEADER_OVERHEAD_SIZE};
         use bytes::BufMut;
@@ -1363,17 +1387,22 @@ impl Session {
             complete: false,
         };
 
-        if !self.send_padding {
-            // No padding, write directly
-            tracing::trace!(
-                "[Session] write_with_padding: Writing {} bytes without padding",
-                buffer.len()
-            );
-            writer.write_all(&buffer).await?;
-            writer.flush().await?;
-            write_guard.complete = true;
-            return Ok(());
-        }
+        let mut buffer = match frame {
+            FrameWrite::LargeData { header, payload } => {
+                let mut parts = bytes::Buf::chain(header.as_slice(), payload);
+                writer.write_all_buf(&mut parts).await?;
+                writer.flush().await?;
+                write_guard.complete = true;
+                return Ok(());
+            }
+            FrameWrite::Encoded(buffer) if !self.send_padding => {
+                writer.write_all(&buffer).await?;
+                writer.flush().await?;
+                write_guard.complete = true;
+                return Ok(());
+            }
+            FrameWrite::Encoded(buffer) => buffer,
+        };
 
         // Increment packet counter
         let pkt = self

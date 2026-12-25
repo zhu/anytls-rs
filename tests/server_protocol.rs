@@ -232,19 +232,21 @@ async fn empty_push_is_not_stream_eof() {
 
 #[tokio::test]
 async fn large_application_write_is_split_into_valid_frames() {
-    let data = Bytes::from(vec![0x5a; MAX_FRAME_PAYLOAD_SIZE * 2 + 1]);
-    let (writer, mut peer) = duplex(data.len() + 64);
+    let data = Bytes::from_iter((0..MAX_FRAME_PAYLOAD_SIZE * 2 + 1).map(|i| i as u8));
+    // Require partial writes within both large frames.
+    let (writer, mut peer) = duplex(1024);
     let session = Session::new_server(empty(), writer, PaddingFactory::default());
-    timeout(DEADLINE, session.write_data_frame(1, data.clone()))
-        .await
-        .unwrap()
-        .unwrap();
-    session.close().await.unwrap();
     let mut wire = Vec::new();
-    timeout(DEADLINE, peer.read_to_end(&mut wire))
-        .await
-        .unwrap()
-        .unwrap();
+    let send = async {
+        session.write_data_frame(1, data.clone()).await.unwrap();
+        session.close().await.unwrap();
+    };
+    timeout(DEADLINE, async {
+        let (_, received) = tokio::join!(send, peer.read_to_end(&mut wire));
+        received.unwrap();
+    })
+    .await
+    .unwrap();
     let mut wire = BytesMut::from(wire.as_slice());
     let mut reconstructed = Vec::new();
     let mut sizes = Vec::new();
@@ -257,6 +259,20 @@ async fn large_application_write_is_split_into_valid_frames() {
     assert!(wire.is_empty());
     assert_eq!(sizes, [MAX_FRAME_PAYLOAD_SIZE, MAX_FRAME_PAYLOAD_SIZE, 1]);
     assert_eq!(reconstructed, data);
+}
+
+#[tokio::test]
+async fn cancelling_a_large_server_frame_after_a_partial_header_closes_the_session() {
+    let (writer, mut peer) = duplex(3);
+    let session = Session::new_server(empty(), writer, PaddingFactory::default());
+    let payload = Bytes::from(vec![42; MAX_FRAME_PAYLOAD_SIZE]);
+    let mut prefix = [0; 3];
+    tokio::select! {
+        result = session.write_data_frame(1, payload) => panic!("unexpected completion: {result:?}"),
+        result = timeout(DEADLINE, peer.read_exact(&mut prefix)) => result.unwrap().unwrap(),
+    };
+    assert_eq!(prefix, [Command::Push as u8, 0, 0]);
+    assert!(session.is_closed());
 }
 
 #[tokio::test]
