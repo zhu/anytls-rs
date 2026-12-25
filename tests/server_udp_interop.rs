@@ -182,6 +182,54 @@ async fn connected_v2_accepts_fragmented_domain_request_and_empty_datagrams() {
     proxy.finish().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_v2_streams_keep_queued_downlink_packets_isolated() {
+    let first_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut first = Proxy::new(true);
+    let mut second = Proxy::new(true);
+
+    let mut first_request = vec![1];
+    first_request.extend(ip_address(first_target.local_addr().unwrap(), true));
+    let mut second_request = vec![1];
+    second_request.extend(ip_address(second_target.local_addr().unwrap(), true));
+    let first_upload = vec![0x31; 37];
+    let second_upload = vec![0x72; 4_097];
+    let first_wire = packet(None, &first_upload);
+    let second_wire = packet(None, &second_upload);
+    tokio::join!(
+        first.send(&first_request, 1),
+        second.send(&second_request, 1)
+    );
+    tokio::join!(
+        first.send(&first_wire, 2_048),
+        second.send(&second_wire, 2_048)
+    );
+
+    let first_peer = receive(&first_target, &first_upload).await;
+    let second_peer = receive(&second_target, &second_upload).await;
+    let first_reply = vec![0xa4; 53];
+    let second_reply = vec![0xd9; 6_149];
+    let (first_sent, second_sent) = tokio::join!(
+        first_target.send_to(&first_reply, first_peer),
+        second_target.send_to(&second_reply, second_peer)
+    );
+    assert_eq!(first_sent.unwrap(), first_reply.len());
+    assert_eq!(second_sent.unwrap(), second_reply.len());
+
+    // Keep both output queues undrained until each stream has enqueued a reply.
+    bounded(async {
+        while first.output.is_empty() || second.output.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    first.expect(&packet(None, &first_reply)).await;
+    second.expect(&packet(None, &second_reply)).await;
+    first.finish().await.unwrap();
+    second.finish().await.unwrap();
+}
+
 async fn unconnected_roundtrip(version_two: bool) {
     let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();

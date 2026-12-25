@@ -412,7 +412,7 @@ async fn proxy_tcp_connection_data_forwarding(
     let result = {
         let to_outbound = async {
             let mut reader = stream.reader().lock().await;
-            let mut buffer = [0; 8192];
+            let mut buffer = vec![0; 8192];
             loop {
                 let n = reader.read(&mut buffer).await?;
                 if n == 0 {
@@ -436,7 +436,7 @@ async fn proxy_tcp_connection_data_forwarding(
             }
         };
         let to_client = async {
-            let mut buffer = [0; 8192];
+            let mut buffer = vec![0; 8192];
             loop {
                 let n = outbound_read.read(&mut buffer).await?;
                 if n == 0 {

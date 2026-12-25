@@ -10,6 +10,7 @@ use crate::session::uot_observer::Registration;
 use crate::session::{Session, Stream, StreamReader};
 use crate::util::{AnyTlsError, Result, resolve_host_addresses_with_cache};
 use bytes::{BufMut, Bytes, BytesMut};
+use std::cell::RefCell;
 use std::future::pending;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,6 +22,10 @@ use tokio::time::{Duration, timeout};
 use tracing::{Instrument, field, info_span};
 
 const MAX_UDP_PACKET_SIZE: usize = u16::MAX as usize;
+
+thread_local! {
+    static UDP_RECEIVE_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_UDP_PACKET_SIZE + 1]);
+}
 
 const INITIAL_REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -184,7 +189,7 @@ impl UdpSockets {
         Err(last_error)
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn readable_socket(&self) -> io::Result<&UdpSocket> {
         loop {
             let initialized = self.initialized.notified();
             let ipv4 = self.ipv4.get();
@@ -200,9 +205,37 @@ impl UdpSockets {
                     ipv6.expect("readable requires an initialized socket")
                 }
             };
-            match socket.try_recv_from(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return result,
+            return Ok(socket);
+        }
+    }
+
+    async fn recv_encoded(
+        &self,
+        is_connect: bool,
+        observation: Option<&Registration<'_>>,
+    ) -> Result<(Bytes, usize)> {
+        loop {
+            let socket = self.readable_socket().await?;
+            // This synchronous borrow ends with an owned packet before any await.
+            let received = UDP_RECEIVE_BUFFER.with_borrow_mut(|buffer| -> Result<Option<_>> {
+                let (length, source) = match socket.try_recv_from(buffer) {
+                    Ok(received) => received,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                if let Some(observation) = observation {
+                    observation.received();
+                }
+                if length > MAX_UDP_PACKET_SIZE {
+                    return Err(AnyTlsError::Protocol(
+                        "truncated or oversized UDP datagram".into(),
+                    ));
+                }
+                let packet = encode_udp_packet(&buffer[..length], (!is_connect).then_some(source))?;
+                Ok(Some((packet, length)))
+            })?;
+            if let Some(received) = received {
+                return Ok(received);
             }
         }
     }
@@ -383,18 +416,8 @@ async fn udp_to_stream(
     stats: &UdpStats,
     observation: Option<&Registration<'_>>,
 ) -> Result<()> {
-    let mut buf = vec![0; MAX_UDP_PACKET_SIZE + 1];
     loop {
-        let (length, source) = sockets.recv_from(&mut buf).await?;
-        if let Some(observation) = observation {
-            observation.received();
-        }
-        if length > MAX_UDP_PACKET_SIZE {
-            return Err(AnyTlsError::Protocol(
-                "truncated or oversized UDP datagram".into(),
-            ));
-        }
-        let packet = encode_udp_packet(&buf[..length], (!is_connect).then_some(source))?;
+        let (packet, length) = sockets.recv_encoded(is_connect, observation).await?;
         stream
             .send_data(packet)
             .await
@@ -481,6 +504,55 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn blocked_udp_write_keeps_its_packet_when_another_stream_receives() {
+        use tokio::sync::mpsc;
+        use tokio_test::{assert_pending, task};
+
+        timeout(Duration::from_secs(3), async {
+            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let first = UdpSockets::default();
+            let second = UdpSockets::default();
+            let target = sender.local_addr().unwrap();
+            let first_socket = first.socket_for(target).await.unwrap();
+            let second_socket = second.socket_for(target).await.unwrap();
+            let destination =
+                |socket: &UdpSocket| (Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
+
+            let (_input, reader) = mpsc::channel(1);
+            let (writer, mut output) = mpsc::channel(1);
+            writer.try_send((1, Bytes::from_static(b"busy"))).unwrap();
+            let (stream, _) = Stream::new(1, StreamReader::new(1, reader), writer);
+            let stats = UdpStats::default();
+            let mut blocked = task::spawn(udp_to_stream(&stream, &first, true, &stats, None));
+
+            sender
+                .send_to(b"first", destination(first_socket))
+                .await
+                .unwrap();
+            first_socket.readable().await.unwrap();
+            assert_pending!(blocked.poll());
+            // Verify the first packet already left the kernel before reusing the buffer.
+            assert_eq!(
+                first_socket.try_recv_from(&mut [0; 8]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+            );
+
+            sender
+                .send_to(b"second reply", destination(second_socket))
+                .await
+                .unwrap();
+            let (packet, _) = second.recv_encoded(true, None).await.unwrap();
+            assert_eq!(&packet[..], b"\x00\x0csecond reply");
+
+            assert_eq!(&output.recv().await.unwrap().1[..], b"busy");
+            assert_pending!(blocked.poll());
+            assert_eq!(&output.recv().await.unwrap().1[..], b"\x00\x05first");
+        })
+        .await
+        .expect("queued UDP delivery timed out");
+    }
+
     #[test]
     fn encode_empty_packet() {
         assert_eq!(&encode_udp_packet(b"", None).unwrap()[..], &[0, 0]);
@@ -533,9 +605,12 @@ mod tests {
                     let (length, peer) = echo.recv_from(&mut buffer).await.unwrap();
                     assert_eq!(&buffer[..length], payload);
                     echo.send_to(payload, peer).await.unwrap();
-                    let (length, source) = sockets.recv_from(&mut buffer).await.unwrap();
-                    assert_eq!(source, target);
-                    assert_eq!(&buffer[..length], payload);
+                    let (packet, length) = sockets.recv_encoded(connected, None).await.unwrap();
+                    assert_eq!(length, payload.len());
+                    assert_eq!(
+                        packet,
+                        encode_udp_packet(payload, (!connected).then_some(target)).unwrap()
+                    );
                 }
                 if connected {
                     assert_eq!(sockets.ipv4.get().unwrap().peer_addr().unwrap(), target);
