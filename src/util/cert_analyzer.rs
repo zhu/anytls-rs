@@ -80,8 +80,13 @@ impl CertificateInfo {
             return Err(AnyTlsError::Tls("No certificates found in PEM data".into()));
         }
 
+        Self::from_der(certs[0].as_ref())
+    }
+
+    /// Parse information from certificate DER bytes.
+    pub(crate) fn from_der(der: &[u8]) -> Result<Self> {
         // Parse X.509 certificate from the first certificate
-        let (_, cert) = X509Certificate::from_der(certs[0].as_ref())
+        let (_, cert) = X509Certificate::from_der(der)
             .map_err(|e| AnyTlsError::Tls(format!("Failed to parse X.509 certificate: {}", e)))?;
 
         Self::from_x509(&cert)

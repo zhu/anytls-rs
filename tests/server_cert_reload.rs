@@ -7,6 +7,58 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
 
+#[cfg(unix)]
+fn create_fifo(path: &std::path::Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the CString owns a NUL-terminated path for the duration of mkfifo.
+    let result = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(result, 0, "failed to create private-key FIFO");
+}
+
+#[cfg(unix)]
+fn open_fifo_writer(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return file,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "certificate reload did not open the private-key FIFO"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("failed to open private-key FIFO: {error}"),
+        }
+    }
+}
+
+fn current_year() -> i32 {
+    i32::from(
+        jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .year(),
+    )
+}
+
+fn manual_reload_config(directory: &tempfile::TempDir) -> CertReloaderConfig {
+    CertReloaderConfig {
+        cert_path: directory.path().join("cert.pem"),
+        key_path: directory.path().join("key.pem"),
+        watch_enabled: false,
+        ..Default::default()
+    }
+}
+
 fn write_certificate(
     config: &CertReloaderConfig,
     not_before_year: i32,
@@ -100,17 +152,8 @@ async fn rejected_reload_keeps_active_certificate(
     error_message: &str,
 ) {
     let directory = tempfile::tempdir().unwrap();
-    let config = CertReloaderConfig {
-        cert_path: directory.path().join("cert.pem"),
-        key_path: directory.path().join("key.pem"),
-        watch_enabled: false,
-        ..Default::default()
-    };
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let config = manual_reload_config(&directory);
+    let year = current_year();
     let original = write_certificate(&config, year - 1, year + 5);
     let reloader = CertReloader::new(config.clone()).unwrap();
     let original_acceptor = reloader.get_acceptor();
@@ -139,22 +182,92 @@ async fn rejected_reload_keeps_active_certificate(
 
 #[tokio::test]
 async fn future_dated_reload_preserves_the_current_certificate() {
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let year = current_year();
     rejected_reload_keeps_active_certificate(year + 1, year + 2, "not valid yet").await;
 }
 
 #[tokio::test]
 async fn expired_reload_preserves_the_current_certificate() {
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let year = current_year();
     rejected_reload_keeps_active_certificate(year - 2, year - 1, "has expired").await;
+}
+
+#[tokio::test]
+async fn async_reload_rejects_a_mismatched_key_without_replacing_the_active_certificate() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = manual_reload_config(&directory);
+    let year = current_year();
+    let original = write_certificate(&config, year - 1, year + 5);
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+    let original_acceptor = reloader.get_acceptor();
+    let original_info = reloader.get_cert_info().unwrap();
+
+    let (replacement_pem, _, _) = certificate_pair(year - 1, year + 6);
+    let (_, unrelated_key, _) = certificate_pair(year - 1, year + 7);
+    std::fs::write(&config.cert_path, replacement_pem).unwrap();
+    std::fs::write(&config.key_path, unrelated_key).unwrap();
+
+    assert!(reloader.reload_async().await.is_err());
+    assert!(Arc::ptr_eq(&original_acceptor, &reloader.get_acceptor()));
+    assert_eq!(
+        reloader.get_cert_info().unwrap().serial_number,
+        original_info.serial_number
+    );
+    assert_eq!(reloader.get_reload_count(), 0);
+    assert!(reloader.get_last_reload().is_none());
+    assert_served_certificate(&reloader, original).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_async_reloads_publish_each_successful_request() {
+    use std::io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = manual_reload_config(&directory);
+    let year = current_year();
+    write_certificate(&config, year - 1, year + 5);
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+    let (first_pem, first_key, _) = certificate_pair(year - 1, year + 6);
+    let (second_pem, second_key, second_certificate) = certificate_pair(year - 1, year + 7);
+    let second_serial = certificate_serial_number(&second_pem);
+    std::fs::write(&config.cert_path, first_pem).unwrap();
+    std::fs::remove_file(&config.key_path).unwrap();
+    create_fifo(&config.key_path);
+
+    let slow_reload = {
+        let reloader = Arc::clone(&reloader);
+        std::thread::spawn(move || reloader.reload())
+    };
+    let mut first_key_writer = open_fifo_writer(&config.key_path);
+
+    replace_file(&config.cert_path, &second_pem);
+    replace_file(&config.key_path, &second_key);
+
+    let second_reload = {
+        let reloader = Arc::clone(&reloader);
+        tokio::spawn(async move { reloader.reload_async().await })
+    };
+    tokio::pin!(second_reload);
+    let second_result = tokio::time::timeout(Duration::from_millis(100), &mut second_reload).await;
+    let second_finished_while_first_waited = second_result.is_ok();
+
+    first_key_writer.write_all(first_key.as_bytes()).unwrap();
+    drop(first_key_writer);
+    slow_reload.join().unwrap().unwrap();
+    match second_result {
+        Ok(result) => result.unwrap().unwrap(),
+        Err(_) => second_reload.await.unwrap().unwrap(),
+    }
+
+    assert_eq!(reloader.get_reload_count(), 2);
+    assert!(reloader.get_last_reload().is_some());
+    assert!(!second_finished_while_first_waited);
+    assert_eq!(
+        reloader.get_cert_info().unwrap().serial_number,
+        second_serial
+    );
+    assert_served_certificate(&reloader, second_certificate).await;
 }
 
 #[tokio::test]
@@ -167,11 +280,7 @@ async fn watcher_reloads_after_atomic_certificate_and_key_replacements_settle() 
         debounce_ms: 500,
         ..Default::default()
     };
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let year = current_year();
     write_certificate(&config, year - 1, year + 5);
     let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
     reloader.clone().start_watching().unwrap();
@@ -218,11 +327,7 @@ async fn watcher_keeps_old_certificate_after_invalid_rotation_and_accepts_next_r
         debounce_ms: 150,
         ..Default::default()
     };
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let year = current_year();
     write_certificate(&config, year - 1, year + 5);
     let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
     reloader.clone().start_watching().unwrap();
@@ -271,11 +376,7 @@ async fn watcher_observes_symlink_target_writes_and_atomic_replacements() {
         debounce_ms: 200,
         ..Default::default()
     };
-    let year = i32::from(
-        jiff::Timestamp::now()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .year(),
-    );
+    let year = current_year();
     let (certificate_pem, private_key_pem, _) = certificate_pair(year - 1, year + 5);
     let target_cert = targets.join("cert.pem");
     let target_key = targets.join("key.pem");
@@ -323,4 +424,38 @@ async fn watcher_observes_symlink_target_writes_and_atomic_replacements() {
     std::fs::write(&replacement_target_key, private_key_pem).unwrap();
     wait_for_certificate_serial(&reloader, &replacement_serial).await;
     assert_served_certificate(&reloader, replacement).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_uses_one_certificate_snapshot_for_tls_and_metadata() {
+    use std::io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = manual_reload_config(&directory);
+    let year = current_year();
+    write_certificate(&config, year - 1, year + 5);
+    let reloader = Arc::new(CertReloader::new(config.clone()).unwrap());
+
+    let (first_pem, first_key, first_certificate) = certificate_pair(year - 1, year + 6);
+    let (second_pem, _, _) = certificate_pair(year - 1, year + 7);
+    std::fs::write(&config.cert_path, &first_pem).unwrap();
+    std::fs::remove_file(&config.key_path).unwrap();
+    create_fifo(&config.key_path);
+
+    let reload = {
+        let reloader = Arc::clone(&reloader);
+        std::thread::spawn(move || reloader.reload())
+    };
+    let mut key_writer = open_fifo_writer(&config.key_path);
+    replace_file(&config.cert_path, &second_pem);
+    key_writer.write_all(first_key.as_bytes()).unwrap();
+    drop(key_writer);
+    reload.join().unwrap().unwrap();
+
+    assert_served_certificate(&reloader, first_certificate).await;
+    assert_eq!(
+        reloader.get_cert_info().unwrap().serial_number,
+        certificate_serial_number(&first_pem)
+    );
 }

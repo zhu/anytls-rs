@@ -84,6 +84,14 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(
     cert_path: P,
     key_path: P,
 ) -> Result<Arc<ServerConfig>> {
+    create_server_config_from_files_with_leaf(cert_path, key_path).map(|(config, _)| config)
+}
+
+/// Create a TLS config and return the exact leaf certificate DER it uses.
+pub(crate) fn create_server_config_from_files_with_leaf<P: AsRef<Path>>(
+    cert_path: P,
+    key_path: P,
+) -> Result<(Arc<ServerConfig>, CertificateDer<'static>)> {
     let cert_file = File::open(&cert_path).map_err(AnyTlsError::Io)?;
     let certs = CertificateDer::pem_reader_iter(cert_file)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -94,6 +102,7 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(
             cert_path.as_ref()
         )));
     }
+    let leaf_cert = certs[0].clone();
 
     let key_file = File::open(&key_path).map_err(AnyTlsError::Io)?;
     let key = PrivateKeyDer::from_pem_reader(key_file)
@@ -104,7 +113,7 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), leaf_cert))
 }
 
 /// Certificate verifier that accepts all certificates (for testing only)

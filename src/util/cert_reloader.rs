@@ -1,11 +1,10 @@
 //! Certificate reloader with file watching and hot reload support
 
-use crate::util::{
-    AnyTlsError, CertStatus, CertificateInfo, Result, create_server_config_from_files,
-};
+use crate::util::tls::create_server_config_from_files_with_leaf;
+use crate::util::{AnyTlsError, CertStatus, CertificateInfo, Result};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
@@ -49,17 +48,18 @@ pub struct CertReloader {
     cert_info: Arc<RwLock<Option<CertificateInfo>>>,
     reload_count: Arc<RwLock<u64>>,
     last_reload: Arc<RwLock<Option<Instant>>>,
+    reload_lock: Mutex<()>,
 }
 
 impl CertReloader {
     /// Create a new certificate reloader
     pub fn new(config: CertReloaderConfig) -> Result<Self> {
-        // Load initial certificate
-        let tls_config = create_server_config_from_files(&config.cert_path, &config.key_path)?;
+        // Keep TLS and certificate metadata tied to the same file read.
+        let (tls_config, leaf_cert) =
+            create_server_config_from_files_with_leaf(&config.cert_path, &config.key_path)?;
         let tls_acceptor = Arc::new(TlsAcceptor::from(tls_config));
 
-        // Analyze certificate
-        let cert_info = CertificateInfo::from_pem_file(&config.cert_path).ok();
+        let cert_info = CertificateInfo::from_der(leaf_cert.as_ref()).ok();
 
         if let Some(ref info) = cert_info {
             info!(
@@ -89,6 +89,7 @@ impl CertReloader {
             cert_info: Arc::new(RwLock::new(cert_info)),
             reload_count: Arc::new(RwLock::new(0)),
             last_reload: Arc::new(RwLock::new(None)),
+            reload_lock: Mutex::new(()),
         })
     }
 
@@ -117,18 +118,40 @@ impl CertReloader {
         *self.last_reload.read().unwrap()
     }
 
+    /// Reload certificates without blocking the current async runtime worker.
+    pub async fn reload_async(self: &Arc<Self>) -> Result<()> {
+        let reloader = Arc::clone(self);
+        tokio::task::spawn_blocking(move || reloader.reload())
+            .await
+            .map_err(|error| AnyTlsError::Tls(format!("Certificate reload task failed: {error}")))?
+    }
+
     /// Reload certificate manually
     pub fn reload(&self) -> Result<()> {
+        // Serialize the full read, validation, and publish operation per reloader.
+        let _reload_guard = self.reload_lock.lock().unwrap();
         let start = Instant::now();
         info!("[CertReloader] Reloading certificate...");
 
-        // Load new certificate
-        let new_config =
-            create_server_config_from_files(&self.config.cert_path, &self.config.key_path)?;
+        // Load TLS config and metadata from one certificate-chain read.
+        let (new_config, leaf_cert) = create_server_config_from_files_with_leaf(
+            &self.config.cert_path,
+            &self.config.key_path,
+        )?;
         let new_acceptor = Arc::new(TlsAcceptor::from(new_config));
+        let new_cert_info = CertificateInfo::from_der(leaf_cert.as_ref())?;
 
-        // Analyze new certificate
-        let new_cert_info = CertificateInfo::from_pem_file(&self.config.cert_path)?;
+        // Validate both validity bounds before replacing the working acceptor.
+        let status = new_cert_info.status_at(SystemTime::now(), self.config.expiry_warning_days);
+        validate_renewal_status(&status)?;
+        if let CertStatus::ExpiringWarning(days) = status
+            && self.config.check_expiry
+        {
+            warn!(
+                "[CertReloader] WARNING: New certificate expiring in {} days",
+                days
+            );
+        }
 
         // Log changes
         if let Some(ref old_info) = *self.cert_info.read().unwrap() {
@@ -143,33 +166,27 @@ impl CertReloader {
             }
         }
 
-        // Validate both validity bounds before replacing the working acceptor.
-        let status = new_cert_info.status_at(SystemTime::now(), self.config.expiry_warning_days);
-        validate_renewal_status(&status)?;
-        if let CertStatus::ExpiringWarning(days) = status
-            && self.config.check_expiry
-        {
-            warn!(
-                "[CertReloader] WARNING: New certificate expiring in {} days",
-                days
-            );
-        }
+        let new_cert_summary = new_cert_info.summary();
 
-        // Update atomically
-        *self.tls_acceptor.write().unwrap() = new_acceptor;
-        *self.cert_info.write().unwrap() = Some(new_cert_info.clone());
-        *self.reload_count.write().unwrap() += 1;
-        *self.last_reload.write().unwrap() = Some(Instant::now());
+        // Publish all state while holding its write locks together. File I/O and
+        // certificate validation above leave the current acceptor available.
+        {
+            let mut tls_acceptor = self.tls_acceptor.write().unwrap();
+            let mut cert_info = self.cert_info.write().unwrap();
+            let mut reload_count = self.reload_count.write().unwrap();
+            let mut last_reload = self.last_reload.write().unwrap();
+            *tls_acceptor = new_acceptor;
+            *cert_info = Some(new_cert_info);
+            *reload_count += 1;
+            *last_reload = Some(Instant::now());
+        }
 
         let elapsed = start.elapsed();
         info!(
             "[CertReloader] Certificate reload completed in {:?}",
             elapsed
         );
-        info!(
-            "[CertReloader] New certificate: {}",
-            new_cert_info.summary()
-        );
+        info!("[CertReloader] New certificate: {}", new_cert_summary);
 
         Ok(())
     }
@@ -277,7 +294,7 @@ impl CertReloader {
                 ) {
                     warn!("[CertReloader] Failed to refresh certificate target watches: {error}");
                 }
-                match reloader.reload() {
+                match reloader.reload_async().await {
                     Ok(()) => info!("[CertReloader] Certificate reloaded successfully"),
                     Err(e) => {
                         error!("[CertReloader] Failed to reload certificate: {}", e);

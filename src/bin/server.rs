@@ -342,20 +342,12 @@ async fn run() -> Result<()> {
 
             info!("[Server] SIGHUP handler ready (send SIGHUP to reload certificates)");
 
-            loop {
-                sighup.recv().await;
+            while sighup.recv().await.is_some() {
                 info!("[Server] SIGHUP received, reloading certificates...");
 
-                match reloader.reload() {
-                    Ok(_) => {
-                        info!("[Server] Certificate reload successful");
-                        if let Some(info) = reloader.get_cert_info() {
-                            info!("[Server] New certificate: {}", info.summary());
-                        }
-                    }
-                    Err(e) => {
-                        error!("[Server] Certificate reload failed: {}", e);
-                    }
+                match reloader.reload_async().await {
+                    Ok(()) => info!("[Server] Certificate reload successful"),
+                    Err(e) => error!("[Server] Certificate reload failed: {}", e),
                 }
             }
         });
