@@ -7,6 +7,7 @@ use crate::session::StreamReader;
 use crate::session::flow_control::{InboundFlow, StreamAdmission};
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,8 +40,10 @@ pub struct Stream {
     // Arc<Mutex<>> 是为了在 poll_read 中获取 &mut
     reader: Arc<tokio::sync::Mutex<StreamReader>>,
 
-    // ===== 写入部分：直接使用 channel，无需锁 =====
     writer_tx: mpsc::Sender<(u32, Bytes)>,
+    // Limited server streams own pending payloads so peer FIN can release them
+    // even while another frame is blocked in the transport.
+    outbound_queue: Option<std::sync::Mutex<VecDeque<Bytes>>>,
 
     // ===== SYNACK 通知 (用于超时检测) =====
     synack_tx: std::sync::Mutex<Option<oneshot::Sender<Result<()>>>>,
@@ -90,6 +93,7 @@ impl Stream {
             id,
             reader: Arc::new(tokio::sync::Mutex::new(reader)),
             writer_tx,
+            outbound_queue: None,
             synack_tx: std::sync::Mutex::new(Some(synack_tx)),
             is_closed: Arc::new(AtomicBool::new(false)),
             close_notify,
@@ -104,6 +108,16 @@ impl Stream {
         };
 
         (stream, synack_rx)
+    }
+
+    pub(crate) fn new_with_queued_output(
+        id: u32,
+        reader: StreamReader,
+        writer_tx: mpsc::Sender<(u32, Bytes)>,
+    ) -> (Self, oneshot::Receiver<Result<()>>) {
+        let (mut stream, rx) = Self::new(id, reader, writer_tx);
+        stream.outbound_queue = Some(Default::default());
+        (stream, rx)
     }
 
     /// Notify that SYNACK has been received
@@ -122,6 +136,17 @@ impl Stream {
 
     fn mark_closed(&self, error: AnyTlsError) {
         self.is_closed.store(true, Ordering::Release);
+        if let Some(queue) = &self.outbound_queue {
+            // Synchronize with publish() before enqueueing a local FIN. Only
+            // terminal paths discard data. Drop arbitrary Bytes owners unlocked.
+            let pending = {
+                let mut queue = queue.lock().expect("stream output queue poisoned");
+                (self.abort_output.load(Ordering::Acquire)
+                    || self.output_terminated.load(Ordering::Acquire))
+                .then(|| std::mem::take(&mut *queue))
+            };
+            drop(pending);
+        }
         self.close_notify.send_replace(true);
         self.finish_synack(Err(error));
     }
@@ -396,9 +421,37 @@ impl Stream {
         &self.reader
     }
 
-    /// Send data through the writer channel (无锁方式)
-    ///
-    /// 这个方法可以被多个任务并发调用，无需任何锁
+    // The shared channel still orders writes and limits all streams together.
+    // In queued mode any nonempty message signals one payload. Only FIN is empty.
+    fn publish(
+        &self,
+        permit: mpsc::Permit<'_, (u32, Bytes)>,
+        data: Bytes,
+    ) -> std::result::Result<(), mpsc::error::SendError<(u32, Bytes)>> {
+        if let Some(queue) = &self.outbound_queue {
+            let mut queue = queue.lock().expect("stream output queue poisoned");
+            if self.is_closed() {
+                return Err(mpsc::error::SendError((self.id, data)));
+            }
+            queue.push_back(data);
+            permit.send((self.id, Bytes::from_static(&[1])));
+        } else {
+            permit.send((self.id, data));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_queued_output(&self, message: Bytes) -> Option<Bytes> {
+        match &self.outbound_queue {
+            Some(queue) => queue
+                .lock()
+                .expect("stream output queue poisoned")
+                .pop_front(),
+            None => Some(message),
+        }
+    }
+
+    /// Wait for a session slot or stream closure before publishing data.
     pub async fn send_data(
         &self,
         data: Bytes,
@@ -411,10 +464,21 @@ impl Stream {
         if data.is_empty() {
             return Ok(());
         }
-        tokio::select! {
+        // Most relays can publish immediately. Queued streams recheck
+        // closure under the FIFO lock, including on this fast path.
+        if self.outbound_queue.is_some()
+            && let Ok(permit) = self.writer_tx.try_reserve()
+        {
+            return self.publish(permit, data);
+        }
+        let permit = tokio::select! {
             biased;
-            _ = self.closed() => Err(mpsc::error::SendError((self.id, data.clone()))),
-            result = self.writer_tx.send((self.id, data.clone())) => result,
+            _ = self.closed() => return Err(mpsc::error::SendError((self.id, data))),
+            permit = self.writer_tx.reserve() => permit,
+        };
+        match permit {
+            Ok(permit) => self.publish(permit, data),
+            Err(_) => Err(mpsc::error::SendError((self.id, data))),
         }
     }
 }
@@ -495,20 +559,10 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
 
-        // Send data to session via channel
-        let data = Bytes::copy_from_slice(buf);
-        tracing::trace!(
-            "[Stream] poll_write: Sending {} bytes to channel for stream {}",
-            buf_len,
-            stream_id
-        );
-        match self.writer_tx.try_send((self.id, data)) {
-            Ok(_) => {
-                tracing::debug!(
-                    "[Stream] poll_write: Successfully sent {} bytes to channel for stream {}",
-                    buf_len,
-                    stream_id
-                );
+        match self.writer_tx.try_reserve() {
+            Ok(permit) => {
+                self.publish(permit, Bytes::copy_from_slice(buf))
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
                 Poll::Ready(Ok(buf.len()))
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -701,6 +755,55 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn queued_writes_and_shutdown_preserve_order_across_both_write_apis() {
+        let (tx, mut rx) = mpsc::channel(3);
+        let flow = InboundFlow::new(Arc::new(InboundByteBudget::default()), None);
+        let (mut stream, _) =
+            Stream::new_with_queued_output(1, StreamReader::new_with_flow(1, flow), tx);
+        stream.write_all(b"first").await.unwrap();
+        stream
+            .send_data(Bytes::from_static(b"second"))
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+
+        for expected in [b"first".as_slice(), b"second"] {
+            let (id, message) = rx.try_recv().unwrap();
+            assert_eq!(id, 1);
+            assert!(!message.is_empty());
+            assert_eq!(stream.take_queued_output(message).unwrap(), expected);
+        }
+        assert_eq!(rx.try_recv().unwrap(), (1, Bytes::new()));
+    }
+
+    #[tokio::test]
+    async fn abort_releases_pending_data_and_cancels_sender_waiting_for_a_slot() {
+        for abort in [Stream::terminate_overload, Stream::close_after_session] {
+            let (tx, _rx) = mpsc::channel(1);
+            let flow = InboundFlow::new(Arc::new(InboundByteBudget::default()), None);
+            let (stream, _) =
+                Stream::new_with_queued_output(1, StreamReader::new_with_flow(1, flow), tx);
+            let data: Arc<[u8]> = Arc::from(&b"pending"[..]);
+            let owner = Arc::downgrade(&data);
+            stream.send_data(Bytes::from_owner(data)).await.unwrap();
+            let send = stream.send_data(Bytes::from_static(b"waiting"));
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                result = &mut send => panic!("unexpected send result: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            abort(&stream);
+            assert!(owner.upgrade().is_none());
+            let err = tokio::time::timeout(std::time::Duration::from_secs(1), send)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.0, (1, Bytes::from_static(b"waiting")));
+        }
     }
 
     #[tokio::test]

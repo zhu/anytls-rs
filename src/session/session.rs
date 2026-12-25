@@ -842,8 +842,15 @@ impl Session {
 
                     // Server side: create stream without waiting for SYNACK
                     // The receiver is discarded since server doesn't need it
-                    let (stream, _synack_rx) =
-                        Stream::new(stream_id, reader, self.stream_data_tx.clone());
+                    let (stream, _synack_rx) = if self.server_stream_limits.is_some() {
+                        Stream::new_with_queued_output(
+                            stream_id,
+                            reader,
+                            self.stream_data_tx.clone(),
+                        )
+                    } else {
+                        Stream::new(stream_id, reader, self.stream_data_tx.clone())
+                    };
 
                     let stream = Arc::new(stream);
                     if let (Some(limits), StreamReceiver::Flow(flow)) =
@@ -1716,6 +1723,18 @@ impl Session {
                         );
                         break;
                     }
+                    // Send data frame. Limited server streams resolve the
+                    // channel notification through their per-stream FIFO.
+                    let stream = {
+                        let streams = self.streams.read().await;
+                        streams.get(&stream_id).cloned()
+                    };
+                    let Some(stream) = stream else {
+                        continue;
+                    };
+                    let Some(data) = stream.take_queued_output(data) else {
+                        continue;
+                    };
                     let data_len = data.len();
                     tracing::debug!(
                         session_id = session_id,
@@ -1724,14 +1743,6 @@ impl Session {
                         stream_id,
                         iteration
                     );
-                    // Send data frame
-                    let stream = {
-                        let streams = self.streams.read().await;
-                        streams.get(&stream_id).cloned()
-                    };
-                    let Some(stream) = stream else {
-                        continue;
-                    };
                     let write_result = stream.write_data_if_open(self, data).await;
                     match write_result {
                         Ok(true) => {
@@ -1888,6 +1899,75 @@ mod tests {
             .is_err(),
             "sender closure must not be interpreted as a shutdown request"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_fin_releases_queued_output_before_writer_resumes_and_preserves_other_stream() {
+        let (writer, mut wire) = duplex(256);
+        let session = Session::new_server_with_limits(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+            2,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(InboundByteBudget::default()),
+            None,
+        );
+        session
+            .handle_frame(Frame::with_data(
+                Command::Settings,
+                0,
+                Bytes::from_static(b"v=1"),
+            ))
+            .await
+            .unwrap();
+        for id in [1, 2] {
+            session
+                .handle_frame(Frame::control(Command::Syn, id))
+                .await
+                .unwrap();
+        }
+        let first = session.streams.read().await[&1].clone();
+        let other = session.streams.read().await[&2].clone();
+
+        // Leave the session writer stopped so it cannot release any owners.
+        let payload: Arc<[u8]> = vec![42; 60_000].into();
+        let retained = Arc::downgrade(&payload);
+        first.send_data(Bytes::from_owner(payload)).await.unwrap();
+        other.send_data(Bytes::from_static(b"one")).await.unwrap();
+        other.send_data(Bytes::from_static(b"two")).await.unwrap();
+        other.close();
+        assert!(retained.upgrade().is_some());
+        session
+            .handle_frame(Frame::control(Command::Fin, 1))
+            .await
+            .unwrap();
+        assert!(
+            retained.upgrade().is_none(),
+            "peer FIN retained pending data"
+        );
+        assert!(first.is_closed());
+
+        let receive = async {
+            let mut buf = BytesMut::new();
+            for expected in [
+                Frame::with_data(Command::Push, 2, Bytes::from_static(b"one")),
+                Frame::with_data(Command::Push, 2, Bytes::from_static(b"two")),
+                Frame::control(Command::Fin, 2),
+            ] {
+                loop {
+                    if let Some(frame) = FrameCodec.decode(&mut buf).unwrap() {
+                        assert_eq!(frame, expected);
+                        break;
+                    }
+                    assert_ne!(wire.read_buf(&mut buf).await.unwrap(), 0);
+                }
+            }
+        };
+        tokio::select! {
+            result = session.process_stream_data() => panic!("unexpected writer exit: {result:?}"),
+            result = time::timeout(Duration::from_secs(1), receive) => result.unwrap(),
+        }
     }
 
     #[tokio::test]
