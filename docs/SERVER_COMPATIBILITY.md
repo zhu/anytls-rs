@@ -2,8 +2,8 @@
 
 ## 版本与范围
 
-`custom-v0.5.4.2` 基于 `zhu/anytls-rs` 的 `9de6b200a6818b5f19e4a3e8af141ca4652396dd`。
-Cargo 与二进制版本使用合法的 SemVer `0.5.4-custom.2`；GitHub tag 沿用这个 fork 的 `custom-v0.5.4.N` 规则。
+本次发布的 GitHub 标签为 `custom-v0.5.7.3`，Cargo 和二进制版本为 `0.5.7-custom.3`。
+版本变化和升级注意事项见[发布说明](RELEASE_NOTES_custom-v0.5.7.3.md)。
 
 本次验证针对 **Rust 服务端 + dae / AnyTLS Go 客户端传输层**。发布包仍包含 Rust 客户端，
 但 Rust 客户端与 Go 服务端的完整互通、HTTP 代理行为不属于本次验证范围。
@@ -67,7 +67,7 @@ SYNACK 超时保护来自 **2.2.94 beta** 公告，不应表述为已经在 2.2.
 - 服务端要求 Settings 先于 SYN，SID 非零并严格递增；合法 SID 跳号仍然允许。
 - 证书状态按当前时钟计算，过期后的第一秒即可被识别；证书监控独立于文件监听开关。
   热重载拒绝已过期或尚未生效的新证书，保留当前有效配置。
-- 更新锁定依赖并将旧 Trust-DNS 自定义解析器迁移到 Hickory 0.26.3；新增真实回环 DNS
+- 更新锁定依赖并将旧 Trust-DNS 自定义解析器迁移到 Hickory 0.26；新增真实回环 DNS
   回归验证非53端口、A/AAAA 答案、UDP 截断后的 TCP 回退及缓存目标端口隔离。
   自定义 DNS 的地址缓存以解析器返回的有效期和 60 秒中较短者为准，TTL 为 0 时不复用。系统解析仍缓存 60 秒。
 
@@ -170,8 +170,11 @@ SERVER_BINARY="$(pwd)/target/debug/anytls-server"
 ```
 
 两个 Go fixture 各自启动并清理 Rust 服务端与 TCP/UDP 目标。任一断言失败都会返回非零状态。
-IPv6 测试需要本机启用 IPv6 回环。测试细节与固定版本见各 fixture 的 README。
+IPv6 测试需要本机启用 IPv6 回环。大包用例要求系统能发送 60,000 字节的 UDP 数据报。
+本次在 Linux 上通过了两套互通测试。在本机 macOS 上，`sysctl net.inet.udp.maxdgram` 为 9216，
+直接向 IPv4 和 IPv6 回环发送 9217 字节即返回 `Message too long`，dae 的三个大包用例也因此失败。
+测试细节与固定版本见各 fixture 的 README。
 
-Release 工作流由 `v*` / `custom-v*` tag 的 push 触发，也支持手动输入完整 tag（例如 `custom-v0.5.4.2`）。
+Release 工作流由 `v*` / `custom-v*` tag 的 push 触发，也支持手动输入完整 tag（例如 `custom-v0.5.7.3`）。
 tag 触发使用已经推送的 tag；手动触发会在验证成功后创建 tag。两种方式都在所有验证和七个平台的
 构建成功后发布 Release、压缩包与 SHA256 文件。版本不匹配或已有 tag 指向另一提交时会拒绝发布。
