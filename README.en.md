@@ -11,7 +11,7 @@ An asynchronous Rust implementation of AnyTLS, including a client and server. Th
 
 ---
 
-> **`custom-v0.5.7.3`** reports binary version `0.5.7-custom.3`. This release adds local metrics and shutdown summaries, reduces forwarding buffer usage, and improves UoT initialization, DNS caching and certificate reloads. See the [release notes](docs/RELEASE_NOTES_custom-v0.5.7.3.md) and [downloads](https://github.com/zhu/anytls-rs/releases/tag/custom-v0.5.7.3).
+> **`custom-v0.5.7.4`** reports binary version `0.5.7-custom.4`. Linux users can opt into systemd management for graceful restarts, upgrades and rollbacks. Existing single-instance deployments remain supported. See the [release notes](docs/RELEASE_NOTES_custom-v0.5.7.4.md) and [downloads](https://github.com/zhu/anytls-rs/releases/tag/custom-v0.5.7.4).
 
 ## Keeping the fork in sync
 

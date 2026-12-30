@@ -11,7 +11,7 @@ AnyTLS 协议的异步 Rust 实现，包含客户端和服务端。这个 fork �
 
 ---
 
-> **`custom-v0.5.7.3`** 的二进制版本为 `0.5.7-custom.3`。本版增加本地指标查询和停机汇总，减少转发缓冲占用，并改进 UoT 初始化、DNS 缓存和证书热重载。详见[发布说明](docs/RELEASE_NOTES_custom-v0.5.7.3.md)和[版本下载](https://github.com/zhu/anytls-rs/releases/tag/custom-v0.5.7.3)。
+> **`custom-v0.5.7.4`** 的二进制版本为 `0.5.7-custom.4`。Linux 新增可选的 systemd 托管模式，支持平滑重启、升级和回滚。现有单实例部署可继续使用。详见[发布说明](docs/RELEASE_NOTES_custom-v0.5.7.4.md)和[版本下载](https://github.com/zhu/anytls-rs/releases/tag/custom-v0.5.7.4)。
 
 ## 上游同步
 
