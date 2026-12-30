@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_rustls::TlsAcceptor;
@@ -26,6 +26,31 @@ pub use crate::session::flow_control::{DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Control-plane role for a server using an externally managed listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedPhase {
+    Prepared,
+    Active,
+    Paused,
+    Trial,
+    Retired,
+}
+
+/// Current managed role and the per-instance retirement deadline, if retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedServerState {
+    pub phase: ManagedPhase,
+    pub retirement_timeout: Option<Duration>,
+    pub retirement_deadline: Option<time::Instant>,
+}
+
+/// Control-plane transition acknowledged by the server's accept loop.
+pub struct ManagedTransition {
+    pub state: ManagedServerState,
+    pub observed: oneshot::Sender<ManagedServerState>,
+    pub response_finished: oneshot::Receiver<()>,
+}
 
 type StreamCallback = Arc<dyn Fn(Arc<crate::session::Stream>) + Send + Sync + 'static>;
 
@@ -210,10 +235,101 @@ impl Server {
         shutdown: impl Future<Output = ()>,
         drain_timeout: Duration,
     ) -> Result<()> {
-        tracing::info!("[Server] Listening on {}", listener.local_addr()?);
+        self.serve_loop(listener, shutdown, drain_timeout, None)
+            .await
+    }
+
+    fn spawn_connection(
+        &self,
+        connections: &mut JoinSet<()>,
+        handshake_slots: &Arc<Semaphore>,
+        shutdown: watch::Receiver<bool>,
+        stream: tokio::net::TcpStream,
+        addr: SocketAddr,
+    ) {
+        let Ok(permit) = self.connection_limit.permits.clone().try_acquire_owned() else {
+            tracing::debug!("[Server] Connection limit reached; rejecting {}", addr);
+            return;
+        };
+        self.connection_limit.admitted();
+        let Some(handshake_permit) = try_acquire_handshake_permit(handshake_slots) else {
+            tracing::debug!("[Server] Handshake limit reached; rejecting {}", addr);
+            return;
+        };
+        let context = ConnectionContext {
+            tls_config: self.tls_config.read().unwrap().clone(),
+            password_hash: self.password_hash,
+            padding: Arc::clone(&self.padding),
+            on_new_stream: self.on_new_stream.clone(),
+            udp_init_timeout: self.udp_init_timeout,
+            metrics: self.metrics.clone(),
+            server_settings: self.server_settings.clone(),
+            handshake_timeout: self.handshake_timeout,
+            shutdown,
+            max_streams_per_session: self.max_streams_per_session,
+            total_streams: self.stream_limit.clone(),
+            inbound_bytes: self.inbound_bytes.clone(),
+        };
+        let span = info_span!(
+            "anytls.connection",
+            peer_addr = %addr,
+            session_id = field::Empty
+        );
+        connections.spawn(
+            async move {
+                // The permit covers TLS, authentication, and the complete session.
+                let _permit = permit;
+                if let Err(error) =
+                    handle_connection((stream, addr), handshake_permit, context).await
+                {
+                    tracing::debug!("[Server] Connection ended: {}", error);
+                }
+            }
+            .instrument(span),
+        );
+    }
+
+    /// Serve an externally managed listener while control-plane state changes.
+    pub async fn serve_managed(
+        &self,
+        listener: TcpListener,
+        transitions: mpsc::UnboundedReceiver<ManagedTransition>,
+        shutdown: impl Future<Output = ()>,
+        drain_timeout: Duration,
+    ) -> Result<()> {
+        self.serve_loop(listener, shutdown, drain_timeout, Some(transitions))
+            .await
+    }
+
+    async fn serve_loop(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()>,
+        drain_timeout: Duration,
+        mut transitions: Option<mpsc::UnboundedReceiver<ManagedTransition>>,
+    ) -> Result<()> {
+        let managed = transitions.is_some();
+        if managed {
+            tracing::info!(
+                "[Server] Managed listener ready on {}",
+                listener.local_addr()?
+            );
+        } else {
+            tracing::info!("[Server] Listening on {}", listener.local_addr()?);
+        }
         if self.metrics.detailed() {
             tracing::info!("[Server] UoT pressure observation enabled");
         }
+
+        let mut state = ManagedServerState {
+            phase: if managed {
+                ManagedPhase::Prepared
+            } else {
+                ManagedPhase::Active
+            },
+            retirement_timeout: None,
+            retirement_deadline: None,
+        };
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -222,10 +338,37 @@ impl Server {
         observation_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let mut accept_backoff = ACCEPT_BACKOFF_MIN;
-        loop {
+        let mut retirement_transition = None;
+        let mut ordinary_shutdown = loop {
+            if state.phase == ManagedPhase::Retired {
+                break false;
+            }
+            let accepting = matches!(state.phase, ManagedPhase::Active | ManagedPhase::Trial);
             tokio::select! {
                 biased;
-                _ = &mut shutdown => break,
+                _ = &mut shutdown => break true,
+                transition = async {
+                    match transitions.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if managed => {
+                    let Some(transition) = transition else {
+                        break true;
+                    };
+                    state = transition.state;
+                    if state.phase == ManagedPhase::Retired {
+                        if let Some(duration) = state.retirement_timeout {
+                            let now = time::Instant::now();
+                            state.retirement_deadline =
+                                Some(now.checked_add(duration).unwrap_or(now));
+                        }
+                        state.retirement_timeout = None;
+                        retirement_transition = Some(transition);
+                    } else {
+                        let _ = transition.observed.send(state);
+                    }
+                }
                 _ = observation_interval.tick() => {
                     self.metrics.pressure.tick(&self.stream_limit.permits, self.metrics.detailed());
                 }
@@ -234,16 +377,14 @@ impl Server {
                         tracing::error!("[Server] Connection task failed: {}", error);
                     }
                 }
-                accepted = listener.accept() => {
+                accepted = listener.accept(), if accepting => {
                     let (stream, addr) = match accepted {
                         Ok(connection) => connection,
                         Err(error) => {
-                            // A reset queued connection or temporary descriptor pressure
-                            // must not terminate the listener and all healthy sessions.
                             tracing::warn!("[Server] Accept failed: {}", error);
                             tokio::select! {
                                 biased;
-                                _ = &mut shutdown => break,
+                                _ = &mut shutdown => break true,
                                 _ = tokio::time::sleep(accept_backoff) => {}
                             }
                             accept_backoff = next_accept_backoff(accept_backoff);
@@ -251,72 +392,86 @@ impl Server {
                         }
                     };
                     accept_backoff = ACCEPT_BACKOFF_MIN;
-                    let Ok(permit) = self.connection_limit.permits.clone().try_acquire_owned() else {
-                        tracing::debug!("[Server] Connection limit reached; rejecting {}", addr);
-                        continue;
-                    };
-                    self.connection_limit.admitted();
-                    let Some(handshake_permit) =
-                        try_acquire_handshake_permit(&handshake_slots)
-                    else {
-                        tracing::debug!("[Server] Handshake limit reached; rejecting {}", addr);
-                        continue;
-                    };
-                    let context = ConnectionContext {
-                        tls_config: self.tls_config.read().unwrap().clone(),
-                        password_hash: self.password_hash,
-                        padding: Arc::clone(&self.padding),
-                        on_new_stream: self.on_new_stream.clone(),
-                        udp_init_timeout: self.udp_init_timeout,
-                        metrics: self.metrics.clone(),
-                        server_settings: self.server_settings.clone(),
-                        handshake_timeout: self.handshake_timeout,
-                        shutdown: shutdown_rx.clone(),
-                        max_streams_per_session: self.max_streams_per_session,
-                        total_streams: self.stream_limit.clone(),
-                        inbound_bytes: self.inbound_bytes.clone(),
-                    };
-                    let span = info_span!(
-                        "anytls.connection",
-                        peer_addr = %addr,
-                        session_id = field::Empty
+                    self.spawn_connection(
+                        &mut connections,
+                        &handshake_slots,
+                        shutdown_rx.clone(),
+                        stream,
+                        addr,
                     );
-                    connections.spawn(async move {
-                        // The permit covers TLS, authentication, and the complete session.
-                        let _permit = permit;
-                        if let Err(error) =
-                            handle_connection((stream, addr), handshake_permit, context).await
-                        {
-                            tracing::debug!("[Server] Connection ended: {}", error);
-                        }
-                    }.instrument(span));
-                }
-            }
-        }
-
-        // Forced cancellation can leave nested proxy tasks awaiting destruction.
-        // Capture occupancy before shutdown starts tearing down their guards.
-        let before_drain = tracing::enabled!(target: "anytls_metrics", tracing::Level::INFO)
-            .then(|| self.metrics());
-        shutdown_tx.send_replace(true);
-        drop(listener);
-        tracing::info!(
-            drain_timeout = ?drain_timeout,
-            "Server stopped accepting connections; draining active sessions"
-        );
-
-        let drain = async {
-            while let Some(result) = connections.join_next().await {
-                if let Err(error) = result {
-                    tracing::error!("[Server] Connection task failed during drain: {}", error);
                 }
             }
         };
-        let deadline_expired = tokio::time::timeout(drain_timeout, drain).await.is_err();
+
+        drop(listener);
+        if let Some(transition) = retirement_transition {
+            // The accept branch has been disabled and the inherited descriptor
+            // is released before the control command is acknowledged.
+            let _ = transition.observed.send(state);
+            let _ = transition.response_finished.await;
+        }
+        let before_drain = tracing::enabled!(target: "anytls_metrics", tracing::Level::INFO)
+            .then(|| self.metrics());
+        if ordinary_shutdown {
+            shutdown_tx.send_replace(true);
+        }
+        tracing::info!(
+            ordinary_shutdown,
+            managed,
+            deadline = ?state.retirement_deadline,
+            "Server stopped accepting connections; draining active sessions"
+        );
+
+        let deadline_expired = {
+            let drain = async {
+                while let Some(result) = connections.join_next().await {
+                    if let Err(error) = result {
+                        tracing::error!("[Server] Connection task failed during drain: {}", error);
+                    }
+                }
+            };
+            tokio::pin!(drain);
+            if ordinary_shutdown {
+                tokio::time::timeout(drain_timeout, &mut drain)
+                    .await
+                    .is_err()
+            } else {
+                let retirement_deadline = state.retirement_deadline;
+                let deadline_expired = async move {
+                    match retirement_deadline {
+                        Some(deadline) => time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::pin!(deadline_expired);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => {
+                            ordinary_shutdown = true;
+                            shutdown_tx.send_replace(true);
+                            let timeout = retirement_deadline.map_or(drain_timeout, |deadline| {
+                                drain_timeout.min(deadline.saturating_duration_since(time::Instant::now()))
+                            });
+                            break time::timeout(timeout, &mut drain).await.is_err();
+                        }
+                        _ = &mut deadline_expired => break true,
+                        _ = observation_interval.tick() => {
+                            self.metrics.pressure.tick(
+                                &self.stream_limit.permits,
+                                self.metrics.detailed(),
+                            );
+                        }
+                        _ = &mut drain => break false,
+                    }
+                }
+            }
+        };
 
         if deadline_expired {
             tracing::warn!(
                 remaining_connections = connections.len(),
+                ordinary_shutdown,
                 "Server drain deadline expired; terminating remaining sessions"
             );
             connections.abort_all();
@@ -1677,5 +1832,204 @@ mod tests {
         assert_eq!(server.inbound_bytes.used(), 0);
         drop(first);
         drop(second);
+    }
+
+    #[tokio::test]
+    async fn managed_pause_and_retire_preserve_established_sessions() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let server = Server::new(
+            "test-password",
+            tls_acceptor,
+            PaddingFactory::default(),
+            None,
+        )
+        .with_stream_handler(move |stream| {
+            accepted_tx.send(stream.id()).unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (transition_tx, transition_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let serving = tokio::spawn(async move {
+            server
+                .serve_managed(
+                    listener,
+                    transition_rx,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                    Duration::from_secs(1),
+                )
+                .await
+        });
+
+        apply_managed_transition(
+            &transition_tx,
+            ManagedServerState {
+                phase: ManagedPhase::Trial,
+                retirement_timeout: None,
+                retirement_deadline: None,
+            },
+        )
+        .await;
+        let mut established = TestClient::connect(address, client_config.clone()).await;
+        established.settings().await;
+        established.send(Frame::control(Command::Syn, 1)).await;
+        assert_eq!(
+            timeout(TEST_DEADLINE, accepted_rx.recv()).await.unwrap(),
+            Some(1)
+        );
+
+        apply_managed_transition(
+            &transition_tx,
+            ManagedServerState {
+                phase: ManagedPhase::Paused,
+                retirement_timeout: None,
+                retirement_deadline: None,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let waiting_tcp = TcpStream::connect(address).await.unwrap();
+        let connector = TlsConnector::from(client_config);
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                connector.connect(ServerName::try_from("localhost").unwrap(), waiting_tcp)
+            )
+            .await
+            .is_err(),
+            "paused listener must leave new TLS handshakes queued"
+        );
+
+        established.send(Frame::control(Command::Syn, 2)).await;
+        assert_eq!(
+            timeout(TEST_DEADLINE, accepted_rx.recv()).await.unwrap(),
+            Some(2)
+        );
+
+        apply_managed_transition(
+            &transition_tx,
+            ManagedServerState {
+                phase: ManagedPhase::Retired,
+                retirement_timeout: Some(Duration::from_secs(2)),
+                retirement_deadline: None,
+            },
+        )
+        .await;
+        established.send(Frame::control(Command::Syn, 3)).await;
+        assert_eq!(
+            timeout(TEST_DEADLINE, accepted_rx.recv()).await.unwrap(),
+            Some(3)
+        );
+        drop(established);
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(stop_tx);
+    }
+
+    #[tokio::test]
+    async fn managed_retirement_keeps_uot_pressure_sampling_until_sessions_drain() {
+        let (tls_acceptor, client_config) = tls_configs();
+        let server = Arc::new(
+            Server::new(
+                "test-password",
+                tls_acceptor,
+                PaddingFactory::default(),
+                None,
+            )
+            .with_uot_pressure_observation(true),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (transition_tx, transition_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let serving = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .serve_managed(
+                        listener,
+                        transition_rx,
+                        async move {
+                            let _ = stop_rx.await;
+                        },
+                        Duration::from_secs(1),
+                    )
+                    .await
+            })
+        };
+
+        apply_managed_transition(
+            &transition_tx,
+            ManagedServerState {
+                phase: ManagedPhase::Trial,
+                retirement_timeout: None,
+                retirement_deadline: None,
+            },
+        )
+        .await;
+        let mut established = TestClient::connect(address, client_config).await;
+        established.settings().await;
+
+        let rejection = crate::session::flow_control::AdmissionFailure::Global;
+        server.metrics.pressure.reject(rejection);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        server.metrics.pressure.reject(rejection);
+        timeout(Duration::from_secs(4), async {
+            while server.metrics()["pressure_active"] == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server should observe sustained global stream pressure");
+
+        apply_managed_transition(
+            &transition_tx,
+            ManagedServerState {
+                phase: ManagedPhase::Retired,
+                retirement_timeout: None,
+                retirement_deadline: None,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(6_500)).await;
+        assert_eq!(
+            server.metrics()["pressure_active"],
+            0,
+            "pressure should recover while the retired session is still draining"
+        );
+
+        drop(established);
+        timeout(TEST_DEADLINE, serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(stop_tx);
+    }
+
+    async fn apply_managed_transition(
+        sender: &mpsc::UnboundedSender<ManagedTransition>,
+        state: ManagedServerState,
+    ) {
+        let (observed, observed_rx) = oneshot::channel();
+        let (response_finished, response_finished_rx) = oneshot::channel();
+        assert!(
+            sender
+                .send(ManagedTransition {
+                    state,
+                    observed,
+                    response_finished: response_finished_rx,
+                })
+                .is_ok()
+        );
+        let observed_state = timeout(TEST_DEADLINE, observed_rx).await.unwrap().unwrap();
+        assert_eq!(observed_state.phase, state.phase);
+        let _ = response_finished.send(());
     }
 }

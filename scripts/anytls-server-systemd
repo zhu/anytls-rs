@@ -1,0 +1,26 @@
+#!/usr/bin/python3 -I
+"""Pin the release before importing its modules or waiting for the installation lock."""
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+source = Path(__file__).resolve(strict=True).parent
+root = source
+if source.parent.name == "releases":
+    root = source.parent.parent
+    pin = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(pin, fcntl.LOCK_SH)
+    if not os.path.samestat(os.fstat(pin), source.stat()):
+        sys.exit("release changed while launching; retry via the stable entry point")
+modules = source / "scripts"
+sys.path.insert(0, str(modules if modules.is_dir() else source))
+
+from anytls_manager import main
+
+try:
+    main(source, root)
+except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyError) as error:
+    sys.exit(f"anytls-server-systemd: {error}")

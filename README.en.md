@@ -161,7 +161,7 @@ Some clients send the header with their first UDP datagram. The stream occupies 
 - `SIGTERM` / `SIGINT` stop admission and close idle sessions immediately. Active sessions close once drained or at the shared deadline.
 - `SIGHUP`: Manually trigger certificate reload (`kill -HUP <pid>` or `killall -HUP anytls-server`)
 
-Linux archives include systemd templates in `examples/systemd/` and an updater for installed servers in `scripts/update-server.py`. The example uses `/opt/anytls`. The updater preserves the script, service unit and environment file. See the [deployment and certificate guide](docs/TLS_CERT_RELOAD_GUIDE.md) and [logging guide](docs/LOGGING_GUIDE.md) (both in Chinese).
+Linux archives include [anytls-server-systemd for portable installations and graceful restarts](docs/SYSTEMD.md). The new instance takes new TCP connections while existing sessions drain for up to one hour by default. Single-instance deployments can still use `examples/systemd/` and `scripts/update-server.py`. See the [deployment and certificate guide](docs/TLS_CERT_RELOAD_GUIDE.md) and [logging guide](docs/LOGGING_GUIDE.md) (in Chinese).
 
 ### anytls-client
 

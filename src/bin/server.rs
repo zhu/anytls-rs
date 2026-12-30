@@ -1,11 +1,15 @@
 //! AnyTLS Server binary
 
+#[cfg(target_os = "linux")]
+mod managed;
 #[cfg(unix)]
 mod metrics;
 
 use anyhow::{Context, Result};
 use anytls_rs::padding::PaddingFactory;
 use anytls_rs::server::{DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_SESSION, Server};
+#[cfg(target_os = "linux")]
+use anytls_rs::util::CertStatus;
 use anytls_rs::util::{
     CertReloader, CertReloaderConfig, StringMap, create_server_config, set_custom_dns_servers,
 };
@@ -41,6 +45,8 @@ async fn run() -> Result<()> {
     // Parse command line arguments first to get log level
     let mut args = std::env::args().skip(1);
     let mut listen_addr = "0.0.0.0:8443".to_string();
+    #[cfg(target_os = "linux")]
+    let mut listen_explicit = false;
     let mut password = None;
     let mut password_file = None;
     let mut padding_scheme_file = None;
@@ -61,6 +67,10 @@ async fn run() -> Result<()> {
     let mut udp_init_timeout_secs: u64 = 0;
     #[cfg(unix)]
     let mut metrics_socket = None;
+    #[cfg(target_os = "linux")]
+    let mut managed_path = None;
+    #[cfg(target_os = "linux")]
+    let mut managed_check = false;
     let mut observe_uot_pressure = false;
     let mut drain_timeout_secs: u64 = 30;
 
@@ -68,6 +78,10 @@ async fn run() -> Result<()> {
         match arg.as_str() {
             "-l" | "--listen" => {
                 listen_addr = args.next().context("Expected listen address after -l")?;
+                #[cfg(target_os = "linux")]
+                {
+                    listen_explicit = true;
+                }
             }
             "-p" | "--password" => {
                 password = Some(args.next().context("Expected password after -p")?);
@@ -132,6 +146,16 @@ async fn run() -> Result<()> {
                         .context("Expected path after --metrics-socket")?,
                 ));
             }
+            #[cfg(target_os = "linux")]
+            "--managed" => {
+                managed_path = Some(PathBuf::from(
+                    args.next().context("Expected path after --managed")?,
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            "--managed-check" => {
+                managed_check = true;
+            }
             "--observe-uot-pressure" => {
                 observe_uot_pressure = true;
             }
@@ -190,6 +214,8 @@ async fn run() -> Result<()> {
                 println!(
                     "       anytls-server metric [uot] [--socket PATH] [--format text|prometheus]"
                 );
+                #[cfg(target_os = "linux")]
+                println!("       anytls-server --managed-check [SERVER OPTIONS]");
                 println!();
                 println!("Options:");
                 println!("  -l, --listen ADDRESS      Listen address (default: 0.0.0.0:8443)");
@@ -224,6 +250,15 @@ async fn run() -> Result<()> {
                 println!(
                     "      --metrics-socket PATH  Serve read-only metrics in a private directory (default: disabled)"
                 );
+                #[cfg(target_os = "linux")]
+                {
+                    println!(
+                        "      --managed PATH        Enable root-controlled managed mode via this private socket"
+                    );
+                    println!(
+                        "      --managed-check       Validate server settings and certificates without listening"
+                    );
+                }
                 println!(
                     "      --observe-uot-pressure  Sample idle UoT streams under pressure (default: disabled)"
                 );
@@ -266,6 +301,38 @@ async fn run() -> Result<()> {
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        if managed_path.is_some() && managed_check {
+            anyhow::bail!("Specify only one of --managed and --managed-check");
+        }
+        if let Some(control_path) = managed_path.as_deref() {
+            if password_file.is_none() || password.is_some() {
+                anyhow::bail!("--managed requires --password-file and does not accept --password");
+            }
+            let metrics_path = metrics_socket
+                .as_deref()
+                .context("--managed requires --metrics-socket")?;
+            if listen_explicit {
+                anyhow::bail!("--managed uses the inherited systemd listener; remove --listen");
+            }
+            if control_path == metrics_path {
+                anyhow::bail!("--managed and --metrics-socket must use different paths");
+            }
+            managed::validate_path(control_path)?;
+            managed::validate_path(metrics_path)?;
+        }
+        if managed_check {
+            listen_addr
+                .parse::<std::net::SocketAddr>()
+                .with_context(|| format!("Invalid listen address {listen_addr}"))?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let managed_readiness = managed_path.is_some() || managed_check;
+    #[cfg(not(target_os = "linux"))]
+    let managed_readiness = false;
 
     // Initialize tracing with configured log level
     tracing_subscriber::fmt()
@@ -340,6 +407,13 @@ async fn run() -> Result<()> {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    if (managed_path.is_some() || managed_check)
+        && let Some(reloader) = &cert_reloader
+    {
+        validate_managed_certificate(reloader, expiry_warning_days)?;
+    }
+
     let mut server_settings_map = StringMap::new();
     if let Some(interval) = idle_session_check_interval {
         server_settings_map.insert("idle_session_check_interval", interval.to_string());
@@ -366,42 +440,37 @@ async fn run() -> Result<()> {
 
     if let Some(ref reloader) = cert_reloader {
         if watch_cert {
-            if let Err(e) = reloader.clone().start_watching() {
-                warn!("[Server] Failed to start certificate file watching: {}", e);
-            } else {
-                info!("[Server] Certificate file watching enabled");
+            match reloader.clone().start_watching() {
+                Ok(()) => info!("[Server] Certificate file watching enabled"),
+                Err(error) => {
+                    if managed_readiness {
+                        return Err(error.into());
+                    }
+                    warn!(
+                        "[Server] Failed to start certificate file watching: {}",
+                        error
+                    );
+                }
             }
         }
-        // Expiry checks also cover manually reloaded certificates, even when
-        // filesystem watching is disabled.
+        #[cfg(not(target_os = "linux"))]
         reloader
             .clone()
             .start_expiry_checker(Duration::from_secs(3600));
+        #[cfg(target_os = "linux")]
+        if !managed_check {
+            // Expiry checks also cover manually reloaded certificates, even when
+            // filesystem watching is disabled.
+            reloader
+                .clone()
+                .start_expiry_checker(Duration::from_secs(3600));
+        }
     }
 
     // Setup SIGHUP signal handler for manual reload (Unix only)
     #[cfg(unix)]
     if let Some(reloader) = cert_reloader.clone() {
-        tokio::spawn(async move {
-            let mut sighup = match signal(SignalKind::hangup()) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("[Server] Failed to setup SIGHUP handler: {}", e);
-                    return;
-                }
-            };
-
-            info!("[Server] SIGHUP handler ready (send SIGHUP to reload certificates)");
-
-            while sighup.recv().await.is_some() {
-                info!("[Server] SIGHUP received, reloading certificates...");
-
-                match reloader.reload_async().await {
-                    Ok(()) => info!("[Server] Certificate reload successful"),
-                    Err(e) => error!("[Server] Certificate reload failed: {}", e),
-                }
-            }
-        });
+        start_certificate_signal_handler(reloader, managed_readiness)?;
     }
 
     #[cfg(not(unix))]
@@ -409,6 +478,12 @@ async fn run() -> Result<()> {
         info!(
             "[Server] Note: SIGHUP signal reload not available on Windows. Use --watch-cert for automatic reload."
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    if managed_check {
+        info!("Managed server settings and certificate are valid");
+        return Ok(());
     }
 
     #[cfg(unix)]
@@ -432,6 +507,31 @@ async fn run() -> Result<()> {
     #[cfg(not(any(unix, windows)))]
     let shutdown = std::future::pending();
     tokio::pin!(shutdown);
+
+    #[cfg(target_os = "linux")]
+    if let Some(control_path) = managed_path {
+        let listener = managed::activation_listener()?;
+        let metrics_path = metrics_socket.context("--managed requires --metrics-socket")?;
+        if control_path == metrics_path {
+            anyhow::bail!("--managed and --metrics-socket must use different paths");
+        }
+        let metrics = metrics::MetricsSocket::bind(metrics_path)?;
+        let control = managed::ManagedSocket::bind(control_path)?;
+        let (transition_tx, transition_rx) = tokio::sync::mpsc::unbounded_channel();
+        let serving = server.serve_managed(
+            listener,
+            transition_rx,
+            shutdown,
+            Duration::from_secs(drain_timeout_secs),
+        );
+        return tokio::select! {
+            biased;
+            result = serving => result.context("Failed to start managed server"),
+            never = control.serve(transition_tx, cert_reloader.clone()) => never,
+            never = metrics.serve(&server) => never,
+        };
+    }
+
     let listener = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
@@ -462,6 +562,46 @@ fn parse_u64(value: &str, flag: &str) -> Result<u64> {
         anyhow::bail!("{} expects a value greater than 0", flag);
     }
     Ok(parsed)
+}
+
+#[cfg(unix)]
+fn start_certificate_signal_handler(reloader: Arc<CertReloader>, required: bool) -> Result<()> {
+    let mut sighup = match signal(SignalKind::hangup()) {
+        Ok(signal) => signal,
+        Err(error) if required => {
+            return Err(error)
+                .context("Failed to setup required SIGHUP certificate reload handler");
+        }
+        Err(error) => {
+            warn!("[Server] Failed to setup SIGHUP handler: {}", error);
+            return Ok(());
+        }
+    };
+    info!("[Server] SIGHUP handler ready (send SIGHUP to reload certificates)");
+    tokio::spawn(async move {
+        while sighup.recv().await.is_some() {
+            info!("[Server] SIGHUP received, reloading certificates...");
+            match reloader.reload_async().await {
+                Ok(()) => info!("[Server] Certificate reload successful"),
+                Err(error) => error!("[Server] Certificate reload failed: {}", error),
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_managed_certificate(reloader: &CertReloader, warning_days: u64) -> Result<()> {
+    let info = reloader
+        .get_cert_info()
+        .context("Failed to inspect the external TLS certificate")?;
+    match info.status(warning_days) {
+        CertStatus::Valid | CertStatus::ExpiringWarning(_) => Ok(()),
+        CertStatus::Expired => anyhow::bail!("TLS certificate has expired"),
+        CertStatus::Invalid(reason) => {
+            anyhow::bail!("TLS certificate is not currently valid: {reason}")
+        }
+    }
 }
 
 fn parse_usize(value: &str, flag: &str) -> Result<usize> {

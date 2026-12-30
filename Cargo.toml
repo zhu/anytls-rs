@@ -62,8 +62,8 @@ notify = "9.0.1"
 x509-parser = "0.18.1"
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 
-# libc is used by the Android non-blocking socket-protect helper.
-[target.'cfg(target_os = "android")'.dependencies]
+# Android socket protection and Linux systemd listener validation.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 libc = "0.2.192"
 
 [dev-dependencies]

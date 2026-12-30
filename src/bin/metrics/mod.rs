@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -120,21 +120,7 @@ pub(super) struct MetricsSocket {
 
 impl MetricsSocket {
     pub(super) fn bind(path: PathBuf) -> Result<Self> {
-        if !path.is_absolute() {
-            bail!("metrics socket path must be absolute: {}", path.display());
-        }
-
-        let parent = path
-            .parent()
-            .context("Expected a metrics socket filename")?;
-        let directory = fs::symlink_metadata(parent)
-            .with_context(|| format!("Failed to inspect metrics directory {}", parent.display()))?;
-        if !directory.is_dir() || directory.mode() & 0o7777 != 0o700 {
-            bail!(
-                "Metrics socket requires a private 0700 directory: {}",
-                parent.display()
-            );
-        }
+        let directory = validate_private_socket_path(&path)?;
 
         let listener = UnixListener::bind(&path)
             .with_context(|| format!("failed to bind metrics socket {}", path.display()))?;
@@ -209,6 +195,22 @@ impl MetricsSocket {
                 && metadata.ino() == self.inode
         })
     }
+}
+
+pub(super) fn validate_private_socket_path(path: &Path) -> Result<fs::Metadata> {
+    if !path.is_absolute() {
+        bail!("socket path must be absolute: {}", path.display());
+    }
+    let parent = path.parent().context("Expected a socket filename")?;
+    let directory = fs::symlink_metadata(parent)
+        .with_context(|| format!("Failed to inspect socket directory {}", parent.display()))?;
+    if !directory.is_dir() || directory.mode() & 0o7777 != 0o700 {
+        bail!(
+            "Socket requires a private 0700 directory: {}",
+            parent.display()
+        );
+    }
+    Ok(directory)
 }
 
 impl Drop for MetricsSocket {

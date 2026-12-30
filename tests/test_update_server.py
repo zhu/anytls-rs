@@ -208,6 +208,7 @@ class UpdateServerTests(unittest.TestCase):
     def _run(
         self,
         *arguments,
+        install_dir=None,
         fail_second_replace=False,
         interrupt_install=False,
         interrupt_restart=False,
@@ -252,7 +253,8 @@ class UpdateServerTests(unittest.TestCase):
                     with mock.patch.object(module.platform, "libc_ver", return_value=("glibc", "2.40")):
                         with replace_patch, restart_patch, identity_patch:
                             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
-                                result = module.main(list(arguments) + ["--install-dir", str(self.install_dir)])
+                                selected_install_dir = install_dir if install_dir is not None else self.install_dir
+                                result = module.main(list(arguments) + ["--install-dir", str(selected_install_dir)])
         return result, output.getvalue(), error.getvalue()
 
     def test_installs_verified_release_and_preserves_deployment_config(self):
@@ -310,6 +312,61 @@ class UpdateServerTests(unittest.TestCase):
                         module.linux_asset_names("custom-v0.5.7.2")[0],
                         "anytls-linux-x86_64-custom-v0.5.7.2.tar.gz",
                     )
+
+    def test_legacy_updater_refuses_managed_markers_but_allows_generic_current_layout(self):
+        independent = self.install_dir / "releases" / "standalone"
+        independent.mkdir(parents=True)
+        module = self._module()
+        module.refuse_managed_directory(independent)
+        state = self.install_dir / ".anytls-versions.json"
+        state.write_text('{"schema": 1, "releases": {}, "history": []}\n')
+        (independent / ".anytls-release.json").write_text("{}\n")
+        # A failed adoption may leave a registered staged release beside the restored legacy binary.
+        module.refuse_managed_directory(self.install_dir)
+        managed_state = self.install_dir / "managed.json"
+        managed_state.write_text("{}")
+        result, _output, error = self._run("--check")
+        self.assertNotEqual(result, 0)
+        self.assertIn("managed installation", error)
+        self.assertFalse(self.requests)
+
+        state.unlink()
+        with self.assertRaisesRegex(module.UpdateError, "managed installation"):
+            module.refuse_managed_directory(self.install_dir)
+        managed_state.unlink()
+        releases = self.install_dir / "releases"
+        version_dir = releases / "0.5.7-custom.1"
+        version_dir.mkdir(parents=True)
+        self._write_server(version_dir / "anytls-server", "0.5.7-custom.1")
+        current = self.install_dir / "current"
+        current.symlink_to("releases/0.5.7-custom.1")
+        result, output, error = self._run("--check", install_dir=current)
+        self.assertEqual(result, 0, error)
+        self.assertIn("Update available", output)
+        self.assertEqual(self.requests, ["https://api.test/latest"])
+
+        managed_state.write_text("{}")
+        with self.assertRaisesRegex(module.UpdateError, "managed release directory"):
+            module.refuse_managed_directory(current)
+        managed_state.unlink()
+        (version_dir / ".anytls-release.json").write_text("{}\n")
+        for managed_path in (self.install_dir, current, version_dir):
+            with self.subTest(path=managed_path):
+                with self.assertRaisesRegex(module.UpdateError, "managed"):
+                    module.refuse_managed_directory(managed_path)
+
+    def test_archive_filter_includes_managed_release_tools(self):
+        module = self._module()
+        for path in (
+            "anytls-server-systemd",
+            "scripts/anytls_versions.py",
+            "scripts/anytls_install.py",
+            "scripts/anytls_manager.py",
+            "scripts/update-server.py",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(module.is_release_file(path))
+                self.assertTrue(module.is_release_file(path, managed=True))
 
     def test_restart_stability_baseline_allows_systemd_counter_reset(self):
         self.state_path.write_text(

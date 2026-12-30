@@ -40,6 +40,14 @@ MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 10_000
 PROC_ROOT = Path("/proc")
+VERSION_STATE_NAME = ".anytls-versions.json"
+MANAGED_EXECUTABLES = {SERVER_NAME, "anytls-client", "anytls-server-systemd"}
+MANAGED_SCRIPTS = {
+    "scripts/anytls_versions.py",
+    "scripts/anytls_install.py",
+    "scripts/anytls_manager.py",
+    "scripts/update-server.py",
+}
 
 VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-custom\.(\d+))?$")
 CUSTOM_TAG_PATTERN = re.compile(r"^custom-v(\d+\.\d+\.\d+)\.(\d+)$")
@@ -281,15 +289,17 @@ def normalized_archive_path(raw_path: str) -> str:
     return "/".join(cleaned)
 
 
-def is_release_file(relative_path: str) -> bool:
-    if relative_path in {SERVER_NAME, "anytls-client", "LICENSE", "README.md", "README.en.md"}:
+def is_release_file(relative_path: str, *, managed: bool = False) -> bool:
+    base_files = {SERVER_NAME, "anytls-client", "LICENSE", "README.md", "README.en.md"}
+    managed_files = MANAGED_EXECUTABLES | MANAGED_SCRIPTS
+    if relative_path in base_files or (managed and relative_path in managed_files):
         return True
     if relative_path.startswith("docs/"):
         return Path(relative_path).suffix.lower() in {".md", ".json"}
     return False
 
 
-def extract_release(archive_path: Path, stage_dir: Path) -> list[str]:
+def extract_release(archive_path: Path, stage_dir: Path, *, managed: bool = False) -> list[str]:
     seen = set()
     install_files = []
     unpacked_bytes = 0
@@ -322,12 +332,14 @@ def extract_release(archive_path: Path, stage_dir: Path) -> list[str]:
                     unpacked_bytes += member.size
                     if unpacked_bytes > MAX_UNPACKED_BYTES:
                         raise UpdateError("release archive exceeds the unpacked-size limit")
-                    if relative_path == SERVER_NAME and member.size == 0:
-                        raise UpdateError("release archive contains an empty anytls-server")
-                    if not is_release_file(relative_path):
+                    required_nonempty = {SERVER_NAME, "anytls-client", "anytls-server-systemd"} if managed else {SERVER_NAME}
+                    if relative_path in required_nonempty and member.size == 0:
+                        raise UpdateError(f"release archive contains an empty {relative_path}")
+                    if not is_release_file(relative_path, managed=managed):
                         continue
                     mode = member.mode & 0o777
-                    if relative_path in {SERVER_NAME, "anytls-client"} and not mode & 0o111:
+                    executable_paths = MANAGED_EXECUTABLES if managed else {SERVER_NAME, "anytls-client"}
+                    if relative_path in executable_paths and not mode & 0o111:
                         raise UpdateError(f"release {relative_path} is not executable")
 
                     destination = stage_dir.joinpath(*PurePosixPath(relative_path).parts)
@@ -346,6 +358,37 @@ def extract_release(archive_path: Path, stage_dir: Path) -> list[str]:
     if SERVER_NAME not in install_files:
         raise UpdateError("release archive is missing anytls-server")
     return install_files
+
+
+def refuse_managed_directory(path: Path) -> None:
+    requested = Path(path)
+    try:
+        resolved = requested.resolve(strict=True)
+    except OSError as error:
+        raise UpdateError(f"installation directory does not exist: {error}") from error
+
+    manifest = ".anytls-release.json"
+    if path_stat(resolved / manifest) is not None:
+        raise UpdateError(f"legacy updater cannot modify a managed release directory: {resolved}")
+    if resolved.parent.name == "releases":
+        root = resolved.parent.parent
+        if path_stat(root / "managed.json") is not None or path_stat(root / VERSION_STATE_NAME) is not None:
+            raise UpdateError(f"legacy updater cannot modify a managed release directory: {resolved}")
+
+    # A failed adoption can leave registered releases next to a restored flat
+    # installation. A current link alone is also common in standalone setups.
+    roots = {resolved}
+    if requested.name == "current" and requested.is_symlink():
+        roots.add(requested.parent)
+    for root in roots:
+        current = root / "current"
+        if path_stat(root / "managed.json") is not None or (
+            current.is_symlink() and (
+                path_stat(root / VERSION_STATE_NAME) is not None
+                or (current.is_dir() and path_stat(current / manifest) is not None)
+            )
+        ):
+            raise UpdateError(f"legacy updater cannot modify a managed installation: {root}")
 
 
 def installation_path(
@@ -766,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
         if platform.system() != "Linux":
             raise UpdateError("update-server.py supports Linux hosts only")
         install_dir = arguments.install_dir if arguments.install_dir is not None else Path(__file__).resolve().parent
+        refuse_managed_directory(install_dir)
         try:
             install_dir = install_dir.resolve(strict=True)
         except OSError as error:

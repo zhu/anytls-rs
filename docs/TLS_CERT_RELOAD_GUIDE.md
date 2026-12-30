@@ -46,6 +46,8 @@ openssl s_client -connect example.com:8443 -servername example.com \
 
 ## Linux 安装与 systemd
 
+以下步骤适用于单实例。需要平滑重启或将现有服务接管到版本目录时，请使用[便携安装与平滑重启指南](SYSTEMD.md)。
+
 从 GitHub Releases 下载与 CPU 架构及 libc 匹配的 Linux 包和对应的 `.sha256` 附件，校验后解压。将 `RELEASE_DIR` 改为解压目录。systemd 示例使用 `/opt/anytls`，从 `/etc/anytls/server.env` 读取参数，从 `/etc/anytls/password` 读取密码。
 
 下面步骤适用于新安装。若已有 AnyTLS 服务，不要直接执行安装命令覆盖其二进制和 unit，先按现有目录与启动配置规划迁移。
